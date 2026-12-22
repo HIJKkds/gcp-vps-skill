@@ -31,11 +31,13 @@
 
 ## 三、常用命令速查
 
-所有子命令均支持 `--json`（便于 Agent 结构化解析）和 `--project <PROJECT_ID>`；变更类子命令均支持 `--dry-run` 先预览实际执行的 `gcloud` 命令。
+建议显式传入 `--project <PROJECT_ID>`，使用 `--json` 获取结构化输出，先用 `--dry-run` 核对变更。预览可能读取云端元数据。项目隔离和最小权限 IAM 仍然必要，资源标签和确认参数只能减少误操作。
 
 ### 1. 前置资格体检（`preflight` / `doctor`）、选项目与费用测算
 
-在建机或配定时策略前，建议先跑一遍 `preflight`，一次性核验**网络连通性、gcloud CLI、账号登录、结算绑定、Compute API、目标区 CPU/IPv4 剩余配额、定时策略 Service Agent IAM 权限以及本地代理客户端状态**，避免中途卡住。
+首次配置时可单独运行 `preflight`。实际执行 `create` 或切区新建时，脚本会在写入前检查网络、登录、项目、结算绑定、Compute API 和目标区 CPU / IPv4 配额。指定时间表时还检查服务代理授权。必需项失败或无法核实时中止。脚本不验证赠金余额、实际抵扣或机房库存。
+
+代理探测仅在验证 HTTPS 代理证书及主机名后才发送代理认证信息。带密码的明文 HTTP 代理会被拒绝。不要把代理凭据发给 Agent。
 
 ```bash
 # 全链路前置资格检查（推荐首次上手或换新区域前先跑）
@@ -65,7 +67,7 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py estimate \
 
 `create` 默认强制注入 `--network-tier=STANDARD`（每结算账号跨区共享每月 200 GiB 免费出站）、`--boot-disk-type=pd-standard`（10 GiB）、临时外部 IPv4、`--no-service-account --no-scopes`（最小权限，不挂项目默认服务账号）及 `managed-by=gcp-vps-skill` 标签；误传 `PREMIUM` 或 SSD 盘会被安全护栏拦截，未知机型直接标记“无法估价”绝不回退套用低价估算。
 
-*(注：Spot / 抢占式实例在 Google Cloud 开发者赠金标准排除项中，如依赖每月赠金抵扣，请保持默认的普通按需 `e2-micro`。)*
+未知价格会暂停建机。核对官方报价并确认费用后，可以追加 `--accept-unknown-price`，其他预检照常执行。Spot 和抢占式实例通常不能使用月度赠金抵扣。
 
 ```bash
 # 先 dry-run 预览命令与 16h/24h 月估算
@@ -88,7 +90,7 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py create \
 # 查看实例状态、公网 IP、网络层级、磁盘和定时策略
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py list
 
-# 启停或删除（实例名唯一时自动解析所在 zone）
+# 启停（实例名唯一时自动解析所在 zone）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py stop vps-tw
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py start vps-tw
 
@@ -98,6 +100,20 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py switch-region \
   --create-if-missing \
   --dry-run
 ```
+
+切区会尝试恢复已完成的解绑和停机操作，包括中途失败时。超时或恢复失败时，应先核查实例、时间表和账单再重试。旧机磁盘会保留，数据不会自动迁移。
+
+**删除确认有变化**　`delete`、`schedule delete` 和 `firewall close` 都需要同一操作预览返回的 `plan_id`。下面的示例删除 VM 并保留所有磁盘。
+
+```bash
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py delete vps-tw --keep-all-disks --dry-run --json
+# 用户核对项目、实例 ID 和全部磁盘后，将 PLAN_ID 替换为上一步输出的值
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py delete vps-tw --keep-all-disks --confirm-delete --plan-id PLAN_ID
+```
+
+执行时重新读取资源并比较计划。发现变化要重新预览确认。保留磁盘仍会产生费用。省略保留选项时，标记为 `autoDelete` 的启动盘及数据盘可能随实例删除。计划 ID 仅用于检测变化，不代替人工授权。
+
+`ssh`、`bootstrap`、`maintain` 和 `traffic --via-ssh` 默认仅访问带托管标签的实例。确需访问其他实例时，逐台核对并明确授权后再传入 `--allow-unmanaged`。
 
 ### 4. 配置 GCP 原生定时开关机（Instance Schedules）
 
@@ -128,14 +144,16 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule attach \
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --preset basic --dry-run
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --bbr --swap 1024 --vnstat --fail2ban --harden-ssh
 
-# 按标签精细管理防火墙端口（必须显式指定 --source-ranges；全网放行需显式加 --allow-public）
+# 请把示例来源替换成实际获准访问的地址。开放全网需另加 --allow-public
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall open \
   --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge \
-  --source-ranges 0.0.0.0/0 --allow-public --instance vps-tw --dry-run
+  --source-ranges 203.0.113.5/32 --instance vps-tw --dry-run
 
 # 一键远程巡检（负载/内存/Swap/磁盘/BBR/流量；追加 --upgrade 可同步做系统更新）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py maintain vps-tw
 ```
+
+防火墙规则默认使用 `default` 网络，可用 `--network` 指定其他 VPC。检查预览的 `affected_instances` 和 `shared_targets`。优先使用独立标签，确需覆盖额外目标时核对后追加 `--allow-shared-tag --plan-id PLAN_ID`。关闭规则会校验托管说明、规则类型、ID 和配置。
 
 ### 6. 查看已用流量（对照 200 GiB 免费红线）
 
@@ -149,7 +167,7 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic --via-ssh --instan
 
 ### 7. 本地开源客户端检测、引导安装与临时 IP 同步（Clash Verge Rev 等）
 
-在提示或协助下载任何客户端前，Skill **会先扫描本机是否已有同类开源客户端**（Clash Verge Rev / Mihomo Party / FlClash / v2rayN / Hiddify / NekoRay / sing-box 等），已有则直接复用，不重复安装。
+使用独立配置文件。更新 IP 支持本工具生成的块状 YAML 节点列表，多节点文件请指定 `--proxy-name`。重名、重复地址字段或无法判定归属时停止写入。安装客户端前先询问并检测本机现有客户端。
 
 ```bash
 # 1) 先扫描本机是否已安装或运行同类客户端

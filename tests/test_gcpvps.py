@@ -861,6 +861,7 @@ class TestAuditRegressionSuite(unittest.TestCase):
     def test_7_preflight_unknown_blocks_ready_and_main_returns_nonzero(self) -> None:
         import contextlib
         import io
+        from unittest.mock import patch
 
         fake = FakeGcloud(
             {
@@ -888,7 +889,7 @@ class TestAuditRegressionSuite(unittest.TestCase):
         self.assertFalse(pre["ready_to_provision"])
 
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with patch.object(gcpvps, "check_google_api_reachability", return_value=(True, "ok")), contextlib.redirect_stdout(buf):
             code = gcpvps.main(["preflight", "--region", "asia-east1", "--skip-client-detect", "--json"], runner=runner)
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(buf.getvalue())["ok"])

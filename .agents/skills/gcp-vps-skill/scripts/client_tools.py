@@ -10,6 +10,8 @@ Safety & UX principles:
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
+import json
 import os
 import pathlib
 import platform
@@ -292,6 +294,11 @@ def validate_server_host(server: str) -> str:
         raise ValueError(
             "`--server` 仅接受纯 IP 或域名（严禁传入含协议头、空白字符或内嵌凭据的 URL）。"
         )
+    try:
+        ipaddress.ip_address(val)
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_.])?", val):
+            raise ValueError("服务器必须为纯 IP 地址或主机名。") from None
     return val
 
 
@@ -593,7 +600,7 @@ def generate_clash_profile_template(
         "log-level: info",
         "",
         "proxies:",
-        f'  - name: "{proxy_name}"',
+        f'  - name: {json.dumps(proxy_name, ensure_ascii=False)}',
         f"    type: {ptype}",
         f"    server: {server}",
         f"    port: {port}",
@@ -601,20 +608,20 @@ def generate_clash_profile_template(
 
     if ptype in {"socks5", "http"}:
         if username:
-            lines.append(f'    username: "{username}"')
+            lines.append(f'    username: {json.dumps(username, ensure_ascii=False)}')
         if password:
-            lines.append(f'    password: "{password}"')
+            lines.append(f'    password: {json.dumps(password, ensure_ascii=False)}')
         lines.append(f"    udp: {'true' if udp else 'false'}")
     elif ptype == "ss":
         lines.append(f"    cipher: {cipher or 'aes-256-gcm'}")
-        lines.append(f'    password: "{password or "REPLACE_WITH_YOUR_PASSWORD"}"')
+        lines.append(f'    password: {json.dumps(password or "REPLACE_WITH_YOUR_PASSWORD", ensure_ascii=False)}')
         lines.append(f"    udp: {'true' if udp else 'false'}")
     elif ptype == "trojan":
-        lines.append(f'    password: "{password or "REPLACE_WITH_YOUR_PASSWORD"}"')
+        lines.append(f'    password: {json.dumps(password or "REPLACE_WITH_YOUR_PASSWORD", ensure_ascii=False)}')
         lines.append(f"    sni: {sni or server}")
         lines.append(f"    udp: {'true' if udp else 'false'}")
     elif ptype == "vless":
-        lines.append(f'    uuid: "{uuid or "REPLACE_WITH_YOUR_UUID"}"')
+        lines.append(f'    uuid: {json.dumps(uuid or "REPLACE_WITH_YOUR_UUID")}')
         lines.append("    network: tcp")
         lines.append("    tls: true")
         lines.append(f"    udp: {'true' if udp else 'false'}")
@@ -629,13 +636,13 @@ def generate_clash_profile_template(
             if short_id:
                 lines.append(f"      short-id: {short_id}")
     elif ptype == "hysteria2":
-        lines.append(f'    password: "{password or "REPLACE_WITH_YOUR_PASSWORD"}"')
+        lines.append(f'    password: {json.dumps(password or "REPLACE_WITH_YOUR_PASSWORD", ensure_ascii=False)}')
         lines.append(f"    sni: {sni or server}")
         if insecure:
             lines.append("    skip-cert-verify: true")
     else:
         if password:
-            lines.append(f'    password: "{password}"')
+            lines.append(f'    password: {json.dumps(password, ensure_ascii=False)}')
         lines.append(f"    udp: {'true' if udp else 'false'}")
 
     rules_lines = [
@@ -644,7 +651,7 @@ def generate_clash_profile_template(
         '  - name: "GCP-VPS"',
         "    type: select",
         "    proxies:",
-        f'      - "{proxy_name}"',
+        f'      - {json.dumps(proxy_name, ensure_ascii=False)}',
         "      - DIRECT",
         "",
         "rules:",
@@ -684,104 +691,91 @@ def update_yaml_server_ip(
     proxy_name: str | None = None,
     allow_multiple: bool = False,
 ) -> tuple[str, int]:
-    """Update `server: <old>` inside a Clash/Mihomo YAML profile, plus any marked
-    `# gcp-vps-bypass-ip` DIRECT CIDR rule for local tunnel profiles.
+    """Edit only the block-list format used by this skill, without reformatting YAML.
 
-    Safety rules:
-    - Validates `new_ip` is a clean host/IP without credentials or whitespace.
-    - Handles quoted loopback addresses (e.g. `"127.0.0.1"`, `'localhost'`).
-    - When `proxy_name` is specified: if NO proxy entry matches `proxy_name`, returns `(yaml_text, 0)`
-      without mutating `# gcp-vps-bypass-ip` rules.
-    - When `proxy_name` is omitted: if the file contains more than 1 proxy entry (including mixed
-      loopback + normal nodes), raises ValueError unless `allow_multiple=True`.
+    Each dash starts a new mapping, regardless of the order of its keys.
+    Refuse ambiguous or unsupported structures before making any file changes.
     """
-    validate_server_host(new_ip)
+    new_ip = validate_server_host(new_ip)
     lines = yaml_text.splitlines(keepends=True)
-
-    name_re = re.compile(r'^\s*-\s*name\s*:\s*["\']?([^"\'\r\n#]+?)["\']?\s*(?:#.*)?$')
-    server_re = re.compile(r'^(\s*server\s*:\s*)([^\s#\r\n]+)(.*)$')
-    bypass_re = re.compile(
-        r'^(\s*-\s*IP-CIDR,)([^,/\r\n]+)(/32,DIRECT,no-resolve\s*#\s*gcp-vps-bypass-ip.*)$'
-    )
-    top_section_re = re.compile(r'^[a-zA-Z0-9_-]+\s*:')
-
-    # Pass 1: inspect structure before mutating anything
-    in_proxies_section = False
-    has_proxies_header = False
-    current_proxy_name: str | None = None
-    proxy_entries: list[dict[str, Any]] = []
-    anonymous_server_lines: list[tuple[int, bool]] = []
+    section = ""
+    entries: list[dict[str, tuple[int, str]]] = []
     bypass_lines: list[int] = []
-
+    seen_proxies = False
+    item_indent: int | None = None
+    field_indent = 0
+    field_re = re.compile(r"([a-zA-Z0-9_-]+)\s*:\s*(.*)$")
+    server_re = re.compile(r"^(\s*(?:-\s+)?server\s*:\s*)([^\s#]+)(.*)$")
+    bypass_re = re.compile(
+        r"^(\s*-\s*IP-CIDR,)([^,/\r\n]+)(/32,DIRECT,no-resolve\s*#\s*gcp-vps-bypass-ip.*)$"
+    )
+    unsupported = "配置结构不明确，仅支持独立的块状 proxies 列表，未修改任何节点。"
     for idx, line in enumerate(lines):
         stripped = line.strip()
-        if bypass_re.match(line):
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0 and not stripped.startswith("-"):
+            key = field_re.fullmatch(stripped)
+            section = key[1] if key else ""
+            if section == "proxies":
+                if seen_proxies or (key[2] and not key[2].startswith("#")):
+                    raise ValueError(unsupported)
+                seen_proxies = True
+            continue
+        if section == "rules" and bypass_re.match(line):
             bypass_lines.append(idx)
+        if section != "proxies":
             continue
-
-        if top_section_re.match(line):
-            if stripped.startswith("proxies:"):
-                in_proxies_section = True
-                has_proxies_header = True
-                current_proxy_name = None
-            else:
-                in_proxies_section = False
-                current_proxy_name = None
+        if "\t" in line[:indent]:
+            raise ValueError(unsupported)
+        dash = re.match(r"^-( +)", stripped)
+        if dash and (item_indent is None or indent == item_indent):
+            item_indent = indent
+            field_indent = indent + dash.end()
+            entries.append({})
+            stripped = stripped[dash.end():]
+        elif not entries or indent < field_indent:
+            raise ValueError(unsupported)
+        elif indent > field_indent:
+            # Nested settings (e.g. reality-opts) are not node addresses.
             continue
+        match = field_re.fullmatch(stripped)
+        if not match:
+            raise ValueError(unsupported)
+        key, value = match.groups()
+        if key not in {"name", "server"}:
+            continue
+        if key in entries[-1]:
+            raise ValueError(unsupported)
+        scalar = re.fullmatch(r"""("[^"\\]*"|'[^']*'|[^"'#&*!|>{}\[\]]+?)(?:\s+#.*)?""", value)
+        if not scalar:
+            raise ValueError(unsupported)
+        value = scalar[1].strip().strip("\"'")
+        if not value or (key == "server" and (not server_re.match(line) or " " in value)):
+            raise ValueError(unsupported)
+        entries[-1][key] = (idx, value)
 
-        if in_proxies_section or not has_proxies_header:
-            m_name = name_re.match(line)
-            if m_name:
-                current_proxy_name = m_name.group(1).strip()
-                proxy_entries.append(
-                    {
-                        "name": current_proxy_name,
-                        "server_lines": [],
-                    }
-                )
-                continue
-            m_srv = server_re.match(line)
-            if m_srv:
-                is_lb = _is_loopback_host(m_srv.group(2))
-                if proxy_entries and current_proxy_name is not None:
-                    proxy_entries[-1]["server_lines"].append((idx, is_lb))
-                else:
-                    anonymous_server_lines.append((idx, is_lb))
-
-    target_server_lines: set[int] = set()
-    update_bypass = False
-
-    if proxy_name is not None:
-        matched_entries = [e for e in proxy_entries if e["name"] == proxy_name]
-        if not matched_entries:
-            # Do NOT mutate global bypass rules when requested proxy_name does not exist
-            return yaml_text, 0
-        for entry in matched_entries:
-            for line_idx, is_lb in entry["server_lines"]:
-                if not is_lb:
-                    target_server_lines.add(line_idx)
-        # Update bypass rule only when matched proxy exists (and either uses loopback or is the sole entry)
-        has_matched_loopback = any(
-            is_lb for entry in matched_entries for _, is_lb in entry["server_lines"]
-        )
-        if bypass_lines and (has_matched_loopback or len(proxy_entries) == 1):
-            update_bypass = True
-    else:
-        total_nodes = len(proxy_entries) + len(anonymous_server_lines)
-        if not allow_multiple and total_nodes > 1:
-            raise ValueError(
-                f"配置文件包含 {total_nodes} 个代理节点（含回环/普通节点混合场景）；"
-                "为防止误改其他节点，请显式传入 `--proxy-name <节点名>`。"
-            )
-        for entry in proxy_entries:
-            for line_idx, is_lb in entry["server_lines"]:
-                if not is_lb:
-                    target_server_lines.add(line_idx)
-        for line_idx, is_lb in anonymous_server_lines:
-            if not is_lb:
-                target_server_lines.add(line_idx)
-        if bypass_lines:
-            update_bypass = True
+    if not entries or any("name" not in e or "server" not in e for e in entries):
+        raise ValueError(unsupported)
+    names = [e["name"][1] for e in entries]
+    if len(set(names)) != len(names):
+        raise ValueError("存在重名节点，请先确保每个节点名称唯一。")
+    if not proxy_name and len(entries) > 1 and not allow_multiple:
+        raise ValueError("配置包含多个节点，请用 --proxy-name 指定唯一目标。")
+    selected = [e for e in entries if proxy_name is None or e["name"][1] == proxy_name]
+    if not selected:
+        return yaml_text, 0
+    target_server_lines = {
+        e["server"][0] for e in selected if not _is_loopback_host(e["server"][1])
+    }
+    update_bypass = bool(bypass_lines) and (
+        len(entries) == 1 or any(_is_loopback_host(e["server"][1]) for e in selected)
+    )
+    if update_bypass and (
+        len(bypass_lines) > 1 or sum(_is_loopback_host(e["server"][1]) for e in entries) > 1
+    ):
+        raise ValueError("多条隧道或绕行规则无法唯一对应，未修改配置。")
 
     updated_count = 0
     out_lines: list[str] = []

@@ -7,7 +7,7 @@
 | 阶段 | 常见卡点 | 先查什么资格 | 不满足时如何提示用户 |
 | --- | --- | --- | --- |
 | **0. 账号与赠金资格** | 以为开通 Google One AI Pro 就会自动免扣费，实际上还没领取/绑定开发者赠金，或选错了没绑结算的项目 | 询问用户是否已开通 Google AI Pro / Ultra 并领取每月开发者赠金；运行 `projects --with-billing` 确认目标项目 `billingEnabled=true` | 明确说明未绑定结算账号无法开 Compute Engine，给出控制台链接 `https://console.cloud.google.com/billing/linkedaccount?project=<PROJECT_ID>`，提示务必用**同一个 Google 账号**领取赠金并绑定结算 |
-| **1. 本机网络资格** | 国内直连执行 `gcloud auth login` 或 `gcloud projects list` 卡死超时 | `preflight` / `doctor` 先测 `oauth2.googleapis.com:443` 连通性与终端代理 | 立即提示开启可用本地代理或 TUN 模式（必要时在终端设置 `HTTPS_PROXY`）后再重试 |
+| **1. 本机网络检查** | 代理无法连接或证书验证失败 | 核对代理地址的协议、主机名及可信证书 | 探测不会向明文 HTTP 代理发送密码。请使用证书有效的 HTTPS 代理，勿在聊天中粘贴带密码的代理地址。 |
 | **2. `gcloud` CLI 安装** | Windows `winget install Google.CloudSDK` 弹 UAC 授权、解包耗时 3–6 分钟，且装完后当前 IDE 的 PATH 未刷新 | `doctor` 自动扫描 PATH 及 Windows/macOS 默认安装目录 | 安装前提前提醒会弹 UAC 授权且耗时数分钟；装完由 `gcpvps.py` 自动兜底路径，无需重启编辑器 |
 | **3. Compute Engine API & 区域配额** | 项目未开 API 直接跑 `list`/`create` 失败；或新账号/未完成结算验证导致区域 `CPUS`/`IN_USE_ADDRESSES` 配额为 0（报 `QUOTA_EXCEEDED`） | 运行 `preflight --region <target>` 检查 `compute.googleapis.com` 与目标区 `CPUS`、`IN_USE_ADDRESSES` 余量 | API 未开则先跑 `enable-api`（首次约 30–60 秒）；配额为 0 则提示先核对结算验证、换其他地区或去 `IAM & Admin → Quotas` 提额 |
 | **4. 建机与防反薅底线** | 误用默认 `PREMIUM` 网络（发往国内约 0.23 USD/GiB）、误开 SSD、误留静态外部 IP（绑定已关机 VM 仍收 0.005 USD/h，解绑闲置 `RESERVED` 收 0.01 USD/h） | `create` 前先跑 `estimate` 对照赠金档位，再用 `--dry-run` 让用户确认配置 | 明确告知亚太 24h 常开约 11.1–12.7 刀（需定时关机压进 10 刀 Pro 赠金），美西免费区虽免算力硬盘但外部 IPv4 仍约 2.4–3.7 刀/月 |
