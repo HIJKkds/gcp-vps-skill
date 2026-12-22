@@ -133,8 +133,11 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client install --client clash-verge-rev --dry-run
 # python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client install --client clash-verge-rev --yes
 
-# STEP 3: export a standalone Clash/Mihomo YAML profile template & refresh ephemeral IP after reboot
-# Note: Direct client-to-VPS connection is recommended for daily use so switching
+# STEP 3: export a standalone Clash/Mihomo YAML profile file & refresh ephemeral IP after reboot
+# Note: Prefer exporting a complete `.yaml` file for local file import over raw single-line
+# share URIs (`vless://` / `hysteria2://`), because some clients (e.g. Nodex, Clash Verge)
+# occasionally fail to parse complex URI query parameters reliably.
+# Direct client-to-VPS connection is recommended for daily use so switching
 # (old proxy -> direct ISP -> new VPS) avoids SSH-tunnel reset & TUN self-loops.
 # If testing via a local SSH tunnel (127.0.0.1), also pass --instance (or --bypass-ip)
 # so a top `IP-CIDR,<VPS_IP>/32,DIRECT,no-resolve` anti-loop rule is injected automatically.

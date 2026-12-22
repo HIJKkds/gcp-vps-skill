@@ -495,6 +495,33 @@ class TestClientTools(unittest.TestCase):
         self.assertIn("server: 127.0.0.1", updated)
         self.assertIn("IP-CIDR,35.212.99.10/32,DIRECT,no-resolve # gcp-vps-bypass-ip", updated)
 
+    def test_vless_reality_and_hy2_yaml_export(self) -> None:
+        vless_yaml = client_tools.generate_clash_profile_template(
+            proxy_name="gcp-jp",
+            server="35.213.2.153",
+            port=443,
+            proxy_type="vless",
+            uuid="test-uuid",
+            sni="dl.google.com",
+            flow="xtls-rprx-vision",
+            public_key="PUBKEY123",
+            short_id="abcd1234",
+        )
+        self.assertIn("flow: xtls-rprx-vision", vless_yaml)
+        self.assertIn("public-key: PUBKEY123", vless_yaml)
+        self.assertIn("short-id: abcd1234", vless_yaml)
+
+        hy2_yaml = client_tools.generate_clash_profile_template(
+            proxy_name="gcp-jp-hy2",
+            server="35.213.2.153",
+            port=443,
+            proxy_type="hysteria2",
+            password="pass",
+            sni="dl.google.com",
+            insecure=True,
+        )
+        self.assertIn("skip-cert-verify: true", hy2_yaml)
+
     def test_cli_update_ip_creates_backup_and_updates_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             prof = pathlib.Path(td) / "vps.yaml"

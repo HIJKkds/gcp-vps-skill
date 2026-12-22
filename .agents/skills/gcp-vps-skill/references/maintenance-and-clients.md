@@ -55,8 +55,9 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
   - 仅用于快速验证新机器通不通，不建议长期当主力（切换配置瞬间旧 SSH 连接会被 `Connection reset`、裸 SSH 易受跨境限速/TCP-over-TCP 衰减）。
   - 导出配置时**必须**传 `--bypass-ip <VPS_IP>`（或同时传 `--server 127.0.0.1 --instance <vm>` 自动填充），在 `rules:` 顶部写入 `IP-CIDR,<VPS_IP>/32,DIRECT,no-resolve`，防止开 TUN 模式时本机 `ssh` 流量回环进客户端导致死锁。
 
-### 3.3 解决“临时 IP + 定时开关机”每天换 IP 的痛点
-因为保留静态外部 IPv4 关机闲置会收 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**。每天开机后 IP 变化时，只需：
+### 3.3 导入方式建议与“临时 IP + 定时开关机”同步
+- **优先导出完整 `.yaml` 文件走本地文件导入**：实测部分客户端（如 Nodex / Clash Verge Rev）直接粘贴单行 `vless://`、`hysteria2://` 分享链接时，偶尔会因为扩展查询参数解析失败而导入报错；通过 `client export-profile --output <file.yaml>` 生成标准 Mihomo YAML 后走**文件导入**最稳定。
+- 因为保留静态外部 IPv4 关机闲置会收 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**（或配合免费 DDNS + 开机自动上报 IP）。每天开机后 IP 变化时，只需：
 1. 首次生成独立 Clash/Mihomo YAML 模板（不改动系统全局代理，不覆盖用户现有配置）：
    ```bash
    python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client export-profile \

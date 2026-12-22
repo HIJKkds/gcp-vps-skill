@@ -1621,6 +1621,11 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
         cipher=args.cipher,
         uuid=args.uuid,
         sni=args.sni,
+        flow=args.flow,
+        public_key=args.public_key,
+        short_id=args.short_id,
+        fingerprint=args.fingerprint,
+        insecure=args.insecure,
         bypass_ip=bypass_ip,
     )
     transition_note = (
@@ -2112,6 +2117,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce.add_argument("--cipher")
     p_ce.add_argument("--uuid")
     p_ce.add_argument("--sni")
+    p_ce.add_argument("--flow", help="VLESS flow, e.g. xtls-rprx-vision")
+    p_ce.add_argument("--public-key", help="VLESS Reality public key")
+    p_ce.add_argument("--short-id", help="VLESS Reality short-id")
+    p_ce.add_argument("--fingerprint", help="uTLS client-fingerprint, e.g. chrome")
+    p_ce.add_argument("--insecure", action="store_true", help="Set skip-cert-verify: true (for self-signed certs)")
     p_ce.add_argument(
         "--bypass-ip",
         help="Add top `IP-CIDR,<ip>/32,DIRECT,no-resolve` rule (auto-resolved when --server 127.0.0.1 + --instance)",

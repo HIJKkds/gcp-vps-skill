@@ -400,6 +400,11 @@ def generate_clash_profile_template(
     cipher: str | None = None,
     uuid: str | None = None,
     sni: str | None = None,
+    flow: str | None = None,
+    public_key: str | None = None,
+    short_id: str | None = None,
+    fingerprint: str | None = None,
+    insecure: bool = False,
     udp: bool = True,
     bypass_ip: str | None = None,
 ) -> str:
@@ -446,12 +451,24 @@ def generate_clash_profile_template(
         lines.append(f"    udp: {'true' if udp else 'false'}")
     elif ptype == "vless":
         lines.append(f'    uuid: "{uuid or "REPLACE_WITH_YOUR_UUID"}"')
+        lines.append("    network: tcp")
         lines.append("    tls: true")
-        lines.append(f"    servername: {sni or server}")
         lines.append(f"    udp: {'true' if udp else 'false'}")
+        if flow:
+            lines.append(f"    flow: {flow}")
+        lines.append(f"    servername: {sni or server}")
+        if fingerprint or public_key:
+            lines.append(f"    client-fingerprint: {fingerprint or 'chrome'}")
+        if public_key:
+            lines.append("    reality-opts:")
+            lines.append(f"      public-key: {public_key}")
+            if short_id:
+                lines.append(f"      short-id: {short_id}")
     elif ptype == "hysteria2":
         lines.append(f'    password: "{password or "REPLACE_WITH_YOUR_PASSWORD"}"')
         lines.append(f"    sni: {sni or server}")
+        if insecure:
+            lines.append("    skip-cert-verify: true")
     else:
         if password:
             lines.append(f'    password: "{password}"')
