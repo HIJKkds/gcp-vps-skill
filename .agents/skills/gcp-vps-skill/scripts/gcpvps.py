@@ -1589,18 +1589,26 @@ def cmd_client_install(_runner: GcloudRunner, args: argparse.Namespace) -> dict[
 
 def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     server = args.server
+    bypass_ip = args.bypass_ip
     zone: str | None = None
-    if not server:
-        if not args.instance:
-            raise GcpVpsError("请传入 `--instance <实例名>` 自动获取公网 IP，或直接传入 `--server <IP/域名>`。")
+    live_ip: str | None = None
+
+    if args.instance and (not server or (not bypass_ip and server.strip().lower() in {"127.0.0.1", "localhost", "::1"})):
         zone = resolve_instance_zone(runner, args.instance, args.zone)
         described = runner.run_json(
             ["compute", "instances", "describe", args.instance, f"--zone={zone}"]
         )
         norm = normalize_instance(described) if isinstance(described, dict) else {}
-        server = norm.get("external_ip")
-        if not server:
+        live_ip = norm.get("external_ip")
+
+    if not server:
+        if not args.instance:
+            raise GcpVpsError("请传入 `--instance <实例名>` 自动获取公网 IP，或直接传入 `--server <IP/域名>`。")
+        if not live_ip:
             raise GcpVpsError(f"实例 `{args.instance}` 当前未分配外部公网 IP（可能处于关机状态）。")
+        server = live_ip
+    elif server.strip().lower() in {"127.0.0.1", "localhost", "::1"} and not bypass_ip and live_ip:
+        bypass_ip = live_ip
 
     proxy_name = args.proxy_name or (args.instance or "gcp-vps")
     yaml_text = client_tools.generate_clash_profile_template(
@@ -1613,6 +1621,13 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
         cipher=args.cipher,
         uuid=args.uuid,
         sni=args.sni,
+        bypass_ip=bypass_ip,
+    )
+    transition_note = (
+        "当前指向本机回环隧道（适合临时验证）：从旧代理切到新配置会经历「旧代理→真实流量→VPS」瞬断，"
+        "已自动保留直连防自环规则；日常长期使用推荐客户端直连 VPS 公网端口。"
+        if server.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+        else "直连 VPS 模式：切换节点时由客户端内核通过真实流量直接拨号至 VPS，免本地常驻隧道且天然免疫 TUN 自环。"
     )
     if args.output and not args.dry_run:
         out_path = pathlib.Path(args.output)
@@ -1622,17 +1637,21 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
             "written": True,
             "output_path": str(out_path.resolve()),
             "server": server,
+            "bypass_ip": bypass_ip,
             "proxy_name": proxy_name,
             "type": args.type,
             "port": args.port,
+            "note": transition_note,
         }
     return {
         "written": False,
         "dry_run": args.dry_run,
         "server": server,
+        "bypass_ip": bypass_ip,
         "proxy_name": proxy_name,
         "type": args.type,
         "port": args.port,
+        "note": transition_note,
         "yaml": yaml_text,
     }
 
@@ -2089,6 +2108,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce.add_argument("--cipher")
     p_ce.add_argument("--uuid")
     p_ce.add_argument("--sni")
+    p_ce.add_argument(
+        "--bypass-ip",
+        help="Add top `IP-CIDR,<ip>/32,DIRECT,no-resolve` rule (auto-resolved when --server 127.0.0.1 + --instance)",
+    )
     p_ce.add_argument("--output", help="Write YAML template to this file path")
     p_ce.add_argument("--dry-run", action="store_true")
 

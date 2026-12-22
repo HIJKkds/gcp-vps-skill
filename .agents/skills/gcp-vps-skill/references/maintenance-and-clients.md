@@ -48,7 +48,14 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
 - **如果用户已有或本机检测到同类客户端 / 活跃代理**：直接复用现有软件，不重复下载。
 - **如果用户确认没有且本机未检测到**：先向用户展示官方开源地址与安装命令预览（`client install --dry-run`），征得用户明确同意后再执行 `client install --yes`（Windows 走 `winget install --exact --id ClashVergeRev.ClashVergeRev`，macOS 走 `brew install --cask clash-verge-rev`）。
 
-### 3.2 解决“临时 IP + 定时开关机”每天换 IP 的痛点
+### 3.2 切换链路注意（旧代理 → 真实流量 → VPS）与防自环
+用户把客户端从原有代理切换到新 VPS 时，本机流量必然经过 **`旧代理流量 → 真实直连流量 → 新 VPS 流量`** 的切换窗口，因此要区分两种接入形态：
+- **方式 A（日常主力推荐：客户端直连 VPS 公网端口）**：客户端内核（Mihomo / sing-box）断开旧节点后，由内核自带直连 socket 经真实网络直接连上 VPS 公网 IP，天然免疫 TUN 模式自环，切换无感且不需要本机额外常驻隧道进程。
+- **方式 B（临时零安装验证：本机 SSH SOCKS5 隧道 `127.0.0.1:10808`）**：
+  - 仅用于快速验证新机器通不通，不建议长期当主力（切换配置瞬间旧 SSH 连接会被 `Connection reset`、裸 SSH 易受跨境限速/TCP-over-TCP 衰减）。
+  - 导出配置时**必须**传 `--bypass-ip <VPS_IP>`（或同时传 `--server 127.0.0.1 --instance <vm>` 自动填充），在 `rules:` 顶部写入 `IP-CIDR,<VPS_IP>/32,DIRECT,no-resolve`，防止开 TUN 模式时本机 `ssh` 流量回环进客户端导致死锁。
+
+### 3.3 解决“临时 IP + 定时开关机”每天换 IP 的痛点
 因为保留静态外部 IPv4 关机闲置会收 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**。每天开机后 IP 变化时，只需：
 1. 首次生成独立 Clash/Mihomo YAML 模板（不改动系统全局代理，不覆盖用户现有配置）：
    ```bash

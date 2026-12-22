@@ -475,6 +475,22 @@ class TestClientTools(unittest.TestCase):
         self.assertIn("server: 35.194.88.99", updated)
         self.assertIn("server: 9.9.9.9", updated)
 
+    def test_loopback_profile_injects_and_updates_bypass_ip_rule(self) -> None:
+        yaml_text = client_tools.generate_clash_profile_template(
+            proxy_name="vps-usw1-ssh",
+            server="127.0.0.1",
+            port=10808,
+            proxy_type="socks5",
+            bypass_ip="35.212.186.89",
+        )
+        self.assertIn("IP-CIDR,35.212.186.89/32,DIRECT,no-resolve # gcp-vps-bypass-ip", yaml_text)
+        updated, count = client_tools.update_yaml_server_ip(
+            yaml_text, "35.212.99.10", proxy_name="vps-usw1-ssh"
+        )
+        self.assertEqual(count, 1)
+        self.assertIn("server: 127.0.0.1", updated)
+        self.assertIn("IP-CIDR,35.212.99.10/32,DIRECT,no-resolve # gcp-vps-bypass-ip", updated)
+
     def test_cli_update_ip_creates_backup_and_updates_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             prof = pathlib.Path(td) / "vps.yaml"
