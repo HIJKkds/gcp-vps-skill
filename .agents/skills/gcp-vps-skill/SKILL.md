@@ -25,7 +25,15 @@ Run commands with `python .agents/skills/gcp-vps-skill/scripts/gcpvps.py <subcom
 ```bash
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py doctor
 ```
-Verifies `gcloud` binary, active login account, default project, billing status, and Compute Engine API (`compute.googleapis.com`). If anything is missing, guide the user through the exact remediation command printed by `doctor`.
+Verifies `gcloud` binary (including automatic fallback to default Windows/macOS install locations if the shell PATH has not refreshed yet), active login account, default project, billing status, and Compute Engine API (`compute.googleapis.com`). If a project or Compute Engine API is not configured yet, use the built-in onboarding helpers:
+```bash
+# List projects with billing status so the user can pick the credit-backed project
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py projects --with-billing
+
+# Select active project & enable Compute Engine API
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py set-project <PROJECT_ID>
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py enable-api
+```
 
 ### 2. Region Presets & Cost Estimation
 Before creating a VM, inspect presets and estimate monthly cost against the user's monthly credit tier (e.g., AI Pro $10, AI Ultra 5x $40, AI Ultra 20x $100):

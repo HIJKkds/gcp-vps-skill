@@ -33,11 +33,16 @@
 
 所有子命令均支持 `--json`（便于 Agent 结构化解析）和 `--project <PROJECT_ID>`；变更类子命令均支持 `--dry-run` 先预览实际执行的 `gcloud` 命令。
 
-### 1. 环境体检与地区/费用测算
+### 1. 环境体检、选项目与地区/费用测算
 
 ```bash
-# 检查 gcloud CLI、登录态、默认项目、结算状态和 Compute Engine API
+# 检查 gcloud CLI、登录态、默认项目、结算状态和 Compute Engine API（支持 Windows/macOS 安装路径自动兜底）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py doctor
+
+# 查看当前账号下的项目及结算绑定状态，并选定默认项目、启用 Compute Engine API
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py projects --with-billing
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py set-project <PROJECT_ID>
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py enable-api
 
 # 查看推荐地区预设（亚太低延迟区 + 美区 Always Free 区）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py presets

@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -153,6 +155,36 @@ class CommandResult:
 ExecFunc = Callable[[list[str]], CommandResult]
 
 
+def _default_gcloud_candidates() -> list[pathlib.Path]:
+    candidates: list[pathlib.Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(
+                pathlib.Path(local_app)
+                / "Google"
+                / "Cloud SDK"
+                / "google-cloud-sdk"
+                / "bin"
+                / "gcloud.cmd"
+            )
+        candidates.extend(
+            [
+                pathlib.Path(r"C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"),
+                pathlib.Path(r"C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"),
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                pathlib.Path("/opt/homebrew/share/google-cloud-sdk/bin/gcloud"),
+                pathlib.Path("/usr/local/share/google-cloud-sdk/bin/gcloud"),
+                pathlib.Path.home() / "google-cloud-sdk" / "bin" / "gcloud",
+            ]
+        )
+    return candidates
+
+
 class GcloudRunner:
     """Thin wrapper around the `gcloud` CLI with injectable execution for testing."""
 
@@ -168,8 +200,14 @@ class GcloudRunner:
 
     def find_binary(self) -> str | None:
         if self._gcloud_bin is not None:
-            return self._gcloud_bin
-        return shutil.which("gcloud")
+            return self._gcloud_bin or None
+        found = shutil.which("gcloud")
+        if found:
+            return found
+        for candidate in _default_gcloud_candidates():
+            if candidate.is_file():
+                return str(candidate)
+        return None
 
     def build_argv(self, args: Sequence[str], include_project: bool = True) -> list[str]:
         binary = self.find_binary()
@@ -198,12 +236,16 @@ class GcloudRunner:
         if self._exec_func is not None:
             result = self._exec_func(argv)
         else:
+            env = os.environ.copy()
+            env["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1"
             completed = subprocess.run(
                 argv,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=env,
                 check=False,
             )
             result = CommandResult(
@@ -214,6 +256,13 @@ class GcloudRunner:
             )
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
+            if "compute.googleapis.com" in detail and (
+                "not enabled" in detail.lower() or "has not been used" in detail.lower()
+            ):
+                raise GcpVpsError(
+                    "当前项目尚未启用 Compute Engine API（compute.googleapis.com）。\n"
+                    "请先运行 `python gcpvps.py enable-api`（或在控制台启用 Compute Engine API）后再重试。"
+                )
             raise GcpVpsError(
                 f"gcloud 命令执行失败 (exit {result.returncode}): {' '.join(argv)}\n{detail}"
             )
@@ -621,7 +670,7 @@ def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any
                 "name": "active_project",
                 "status": "FAIL",
                 "detail": "未设置默认 GCP 项目",
-                "fix": "gcloud projects list && gcloud config set project <PROJECT_ID>",
+                "fix": "先运行 `python gcpvps.py projects` 查看项目，再运行 `python gcpvps.py set-project <PROJECT_ID>`",
             }
         )
         return {"ok": False, "checks": checks}
@@ -666,12 +715,53 @@ def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any
                 "name": "compute_api",
                 "status": "FAIL",
                 "detail": "Compute Engine API 未启用",
-                "fix": "gcloud services enable compute.googleapis.com",
+                "fix": "运行 `python gcpvps.py enable-api`（或 `gcloud services enable compute.googleapis.com`）",
             }
         )
 
     ok = all(c["status"] != "FAIL" for c in checks)
     return {"ok": ok, "project": project, "checks": checks}
+
+
+def cmd_projects(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    raw_projects = runner.run_json(["projects", "list"], include_project=False) or []
+    items: list[dict[str, Any]] = []
+    for p in raw_projects:
+        pid = p.get("projectId", "")
+        entry: dict[str, Any] = {
+            "project_id": pid,
+            "name": p.get("name", ""),
+            "project_number": str(p.get("projectNumber", "")),
+            "billing_enabled": None,
+            "billing_account": None,
+        }
+        if args.with_billing and pid:
+            b = runner.run_json(
+                ["billing", "projects", "describe", pid],
+                include_project=False,
+                check=False,
+            )
+            if isinstance(b, dict):
+                entry["billing_enabled"] = bool(b.get("billingEnabled"))
+                entry["billing_account"] = b.get("billingAccountName") or None
+        items.append(entry)
+    return {"projects": items}
+
+
+def cmd_set_project(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    gcloud_args = ["config", "set", "project", args.project_id]
+    if args.dry_run:
+        return {"dry_run": True, "project_id": args.project_id, "command": ["gcloud", *gcloud_args]}
+    runner.run(gcloud_args, include_project=False)
+    return {"dry_run": False, "project_id": args.project_id, "configured": True}
+
+
+def cmd_enable_api(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    gcloud_args = ["services", "enable", "compute.googleapis.com"]
+    if args.dry_run:
+        return {"dry_run": True, "service": "compute.googleapis.com", "command": ["gcloud", *gcloud_args]}
+    runner.run(gcloud_args)
+    return {"dry_run": False, "service": "compute.googleapis.com", "enabled": True}
 
 
 def cmd_presets(_runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]:
@@ -1141,6 +1231,22 @@ def print_human(command: str, data: dict[str, Any]) -> None:
                 print(f"        -> 修复建议: {c['fix']}")
         return
 
+    if command == "projects":
+        projects = data["projects"]
+        if not projects:
+            print("未找到可用的 GCP 项目。")
+            return
+        print("当前账号下的 GCP 项目:")
+        for p in projects:
+            if p["billing_enabled"] is True:
+                b_str = f"已绑结算 ({p['billing_account']})"
+            elif p["billing_enabled"] is False:
+                b_str = "未绑结算"
+            else:
+                b_str = "未查询结算(加 --with-billing 可查)"
+            print(f"  - {p['project_id']:<30} | {p['name']:<16} | #{p['project_number']} | {b_str}")
+        return
+
     if command == "presets":
         print("推荐地区预设:")
         for p in data["presets"]:
@@ -1227,6 +1333,31 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Check gcloud CLI, login, project, billing, and Compute API",
     )
+    p_proj = subparsers.add_parser(
+        "projects",
+        parents=[common],
+        help="List GCP projects for the active account (optionally with billing status)",
+    )
+    p_proj.add_argument(
+        "--with-billing",
+        action="store_true",
+        help="Also query billing linkage for each project",
+    )
+    p_setp = subparsers.add_parser(
+        "set-project",
+        parents=[common],
+        help="Set the default active gcloud project",
+    )
+    p_setp.add_argument("project_id", help="Target GCP project ID")
+    p_setp.add_argument("--dry-run", action="store_true")
+
+    p_en = subparsers.add_parser(
+        "enable-api",
+        parents=[common],
+        help="Enable Compute Engine API (compute.googleapis.com) on the active project",
+    )
+    p_en.add_argument("--dry-run", action="store_true")
+
     subparsers.add_parser(
         "presets",
         parents=[common],
@@ -1363,6 +1494,12 @@ def dispatch(args: argparse.Namespace, runner: GcloudRunner) -> dict[str, Any]:
     cmd = args.command
     if cmd == "doctor":
         return cmd_doctor(runner, args)
+    if cmd == "projects":
+        return cmd_projects(runner, args)
+    if cmd == "set-project":
+        return cmd_set_project(runner, args)
+    if cmd == "enable-api":
+        return cmd_enable_api(runner, args)
     if cmd == "presets":
         return cmd_presets(runner, args)
     if cmd == "estimate":

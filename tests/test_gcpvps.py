@@ -311,6 +311,40 @@ class TestMockedWorkflows(unittest.TestCase):
         a3 = parser.parse_args(["schedule", "create", "--name", "s1", "--region", "asia-east1", "--stop-cron", "0 1 * * *", "--json"])
         self.assertTrue(a3.json)
 
+    def test_projects_with_billing_and_compute_api_error_translation(self) -> None:
+        fake = FakeGcloud(
+            {
+                ("projects", "list", "--format=json"): gcpvps.CommandResult(
+                    0,
+                    json.dumps([{"projectId": "p1", "name": "Demo", "projectNumber": "999"}]),
+                    "",
+                    [],
+                ),
+                ("billing", "projects", "describe", "p1", "--format=json"): gcpvps.CommandResult(
+                    0,
+                    json.dumps({"billingEnabled": True, "billingAccountName": "billingAccounts/AAA"}),
+                    "",
+                    [],
+                ),
+                ("compute", "instances", "list", "--format=json"): gcpvps.CommandResult(
+                    1,
+                    "",
+                    "ERROR: API [compute.googleapis.com] not enabled on project [p1].",
+                    [],
+                ),
+            }
+        )
+        runner = gcpvps.GcloudRunner(project="p1", exec_func=fake, gcloud_bin="gcloud")
+        args = gcpvps.build_parser().parse_args(["projects", "--with-billing"])
+        res = gcpvps.dispatch(args, runner)
+        self.assertEqual(len(res["projects"]), 1)
+        self.assertTrue(res["projects"][0]["billing_enabled"])
+
+        list_args = gcpvps.build_parser().parse_args(["list"])
+        with self.assertRaises(gcpvps.GcpVpsError) as ctx:
+            gcpvps.dispatch(list_args, runner)
+        self.assertIn("enable-api", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
