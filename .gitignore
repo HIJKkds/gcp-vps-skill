@@ -1,0 +1,21 @@
+# Secrets & GCP credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*credentials*.json
+*service-account*.json
+gcloud-key*.json
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Runtime / caches
+__pycache__/
+*.pyc
+.venv/
+node_modules/
