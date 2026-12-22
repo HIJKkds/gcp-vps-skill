@@ -6,8 +6,11 @@ to manage personal Google Cloud Compute Engine VPS instances with cost-safe guar
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
+import ipaddress
 import json
+import math
 import os
 import pathlib
 import re
@@ -15,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import urllib.parse
 from typing import Any, Callable, Sequence
 
 _SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
@@ -26,12 +30,16 @@ import vps_ops  # noqa: E402
 
 MANAGED_LABEL_KEY = "managed-by"
 MANAGED_LABEL_VALUE = "gcp-vps-skill"
+PRICING_AS_OF = "2026-12-22"
 HOURS_PER_MONTH = 730.0
 EXTERNAL_IPV4_HOURLY_USD = 0.005
+SPOT_EXTERNAL_IPV4_HOURLY_USD = 0.0025
 UNUSED_STATIC_IP_HOURLY_USD = 0.01
 STANDARD_FREE_EGRESS_GIB = 200.0
-PREMIUM_FREE_EGRESS_GIB = 1.0
+STANDARD_EGRESS_TIER1_CAP_GIB = 10240.0
+PREMIUM_WORLDWIDE_FREE_EGRESS_GIB = 1.0
 ALWAYS_FREE_DISK_GIB = 30.0
+DEFAULT_GCLOUD_TIMEOUT_SEC = 120.0
 
 INSTANCE_NAME_RE = re.compile(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$")
 
@@ -53,6 +61,8 @@ class RegionPreset:
     e2_small_hourly_usd: float
     spot_e2_micro_hourly_usd: float
     spot_e2_small_hourly_usd: float
+    pd_standard_monthly_usd_per_gib: float
+    standard_egress_overage_usd_per_gib: float
     notes: str
 
 
@@ -63,10 +73,12 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="Taiwan (Changhua)",
         default_zone="asia-east1-b",
         always_free_eligible=False,
-        e2_micro_hourly_usd=0.0097,
-        e2_small_hourly_usd=0.0194,
+        e2_micro_hourly_usd=0.009698985,
+        e2_small_hourly_usd=0.01939797,
         spot_e2_micro_hourly_usd=0.0050,
         spot_e2_small_hourly_usd=0.0098,
+        pd_standard_monthly_usd_per_gib=0.04,
+        standard_egress_overage_usd_per_gib=0.11,
         notes="Low-latency Asia primary",
     ),
     "asia-east2": RegionPreset(
@@ -75,11 +87,13 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="Hong Kong",
         default_zone="asia-east2-a",
         always_free_eligible=False,
-        e2_micro_hourly_usd=0.0105,
-        e2_small_hourly_usd=0.0210,
-        spot_e2_micro_hourly_usd=0.0054,
-        spot_e2_small_hourly_usd=0.0105,
-        notes="Lowest latency for South/East China",
+        e2_micro_hourly_usd=0.011720168,
+        e2_small_hourly_usd=0.023440336,
+        spot_e2_micro_hourly_usd=0.0058,
+        spot_e2_small_hourly_usd=0.0116,
+        pd_standard_monthly_usd_per_gib=0.0498,
+        standard_egress_overage_usd_per_gib=0.11,
+        notes="Lowest physical latency for South China (AI region restrictions apply)",
     ),
     "asia-northeast1": RegionPreset(
         region="asia-northeast1",
@@ -87,10 +101,12 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="Tokyo, Japan",
         default_zone="asia-northeast1-b",
         always_free_eligible=False,
-        e2_micro_hourly_usd=0.0097,
-        e2_small_hourly_usd=0.0194,
-        spot_e2_micro_hourly_usd=0.0050,
-        spot_e2_small_hourly_usd=0.0098,
+        e2_micro_hourly_usd=0.010745715,
+        e2_small_hourly_usd=0.02149143,
+        spot_e2_micro_hourly_usd=0.0054,
+        spot_e2_small_hourly_usd=0.0108,
+        pd_standard_monthly_usd_per_gib=0.052,
+        standard_egress_overage_usd_per_gib=0.11,
         notes="Stable Asia primary",
     ),
     "asia-southeast1": RegionPreset(
@@ -99,10 +115,12 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="Singapore",
         default_zone="asia-southeast1-b",
         always_free_eligible=False,
-        e2_micro_hourly_usd=0.0097,
-        e2_small_hourly_usd=0.0194,
-        spot_e2_micro_hourly_usd=0.0050,
-        spot_e2_small_hourly_usd=0.0098,
+        e2_micro_hourly_usd=0.010333268,
+        e2_small_hourly_usd=0.020666536,
+        spot_e2_micro_hourly_usd=0.0052,
+        spot_e2_small_hourly_usd=0.0104,
+        pd_standard_monthly_usd_per_gib=0.044,
+        standard_egress_overage_usd_per_gib=0.11,
         notes="Southeast Asia / backup Asia node",
     ),
     "us-west1": RegionPreset(
@@ -111,10 +129,12 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="Oregon, USA",
         default_zone="us-west1-b",
         always_free_eligible=True,
-        e2_micro_hourly_usd=0.0084,
-        e2_small_hourly_usd=0.0168,
+        e2_micro_hourly_usd=0.008378,
+        e2_small_hourly_usd=0.016756,
         spot_e2_micro_hourly_usd=0.0050,
         spot_e2_small_hourly_usd=0.0085,
+        pd_standard_monthly_usd_per_gib=0.04,
+        standard_egress_overage_usd_per_gib=0.085,
         notes="US Always Free eligible (IPv4 still billed)",
     ),
     "us-central1": RegionPreset(
@@ -123,10 +143,12 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="Iowa, USA",
         default_zone="us-central1-a",
         always_free_eligible=True,
-        e2_micro_hourly_usd=0.0084,
-        e2_small_hourly_usd=0.0168,
+        e2_micro_hourly_usd=0.008378,
+        e2_small_hourly_usd=0.016756,
         spot_e2_micro_hourly_usd=0.0050,
         spot_e2_small_hourly_usd=0.0085,
+        pd_standard_monthly_usd_per_gib=0.04,
+        standard_egress_overage_usd_per_gib=0.085,
         notes="US Always Free eligible (IPv4 still billed)",
     ),
     "us-east1": RegionPreset(
@@ -135,10 +157,12 @@ REGION_PRESETS: dict[str, RegionPreset] = {
         label="South Carolina, USA",
         default_zone="us-east1-b",
         always_free_eligible=True,
-        e2_micro_hourly_usd=0.0084,
-        e2_small_hourly_usd=0.0168,
+        e2_micro_hourly_usd=0.008378,
+        e2_small_hourly_usd=0.016756,
         spot_e2_micro_hourly_usd=0.0050,
         spot_e2_small_hourly_usd=0.0085,
+        pd_standard_monthly_usd_per_gib=0.04,
+        standard_egress_overage_usd_per_gib=0.085,
         notes="US Always Free eligible (IPv4 still billed)",
     ),
 }
@@ -201,10 +225,20 @@ class GcloudRunner:
         project: str | None = None,
         exec_func: ExecFunc | None = None,
         gcloud_bin: str | None = None,
+        timeout_sec: float | None = None,
     ) -> None:
         self.project = project
         self._exec_func = exec_func
         self._gcloud_bin = gcloud_bin
+        if timeout_sec is not None:
+            self.timeout_sec = timeout_sec
+        else:
+            env_timeout = os.environ.get("GCPVPS_GCLOUD_TIMEOUT", "").strip()
+            try:
+                parsed_t = float(env_timeout) if env_timeout else DEFAULT_GCLOUD_TIMEOUT_SEC
+                self.timeout_sec = parsed_t if (math.isfinite(parsed_t) and parsed_t > 0) else DEFAULT_GCLOUD_TIMEOUT_SEC
+            except ValueError:
+                self.timeout_sec = DEFAULT_GCLOUD_TIMEOUT_SEC
 
     def find_binary(self) -> str | None:
         if self._gcloud_bin is not None:
@@ -239,23 +273,33 @@ class GcloudRunner:
         *,
         include_project: bool = True,
         check: bool = True,
+        timeout_sec: float | None = None,
     ) -> CommandResult:
         argv = self.build_argv(args, include_project=include_project)
+        safe_cmd = client_tools.sanitize_text(" ".join(argv))
+        effective_timeout = timeout_sec if timeout_sec is not None else self.timeout_sec
         if self._exec_func is not None:
             result = self._exec_func(argv)
         else:
             env = os.environ.copy()
             env["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1"
-            completed = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                check=False,
-            )
+            try:
+                completed = subprocess.run(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=effective_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise GcpVpsError(
+                    f"gcloud 命令执行超时（>{effective_timeout:.0f}s）：{safe_cmd}\n"
+                    "请检查当前网络/代理连通性（可先运行 `python gcpvps.py doctor`），或通过环境变量 `GCPVPS_GCLOUD_TIMEOUT` 调整超时时间。"
+                ) from exc
             result = CommandResult(
                 returncode=completed.returncode,
                 stdout=completed.stdout,
@@ -263,7 +307,7 @@ class GcloudRunner:
                 argv=argv,
             )
         if check and result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
+            detail = client_tools.sanitize_text((result.stderr or result.stdout or "").strip())
             low = detail.lower()
             if "compute.googleapis.com" in low and (
                 "not enabled" in low or "has not been used" in low
@@ -292,7 +336,7 @@ class GcloudRunner:
                     "同时确认当前网络可访问外网且默认 SSH（TCP 22）未被拦截。"
                 )
             raise GcpVpsError(
-                f"gcloud 命令执行失败 (exit {result.returncode}): {' '.join(argv)}\n{detail}"
+                f"gcloud 命令执行失败 (exit {result.returncode}): {safe_cmd}\n{detail}"
             )
         return result
 
@@ -315,7 +359,8 @@ class GcloudRunner:
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:
-            raise GcpVpsError(f"解析 gcloud JSON 输出失败: {exc}\n原始输出: {text[:400]}") from exc
+            safe_sample = client_tools.sanitize_text(text[:400])
+            raise GcpVpsError(f"解析 gcloud JSON 输出失败: {exc}\n原始输出: {safe_sample}") from exc
 
 
 def extract_tail(url_or_name: str) -> str:
@@ -373,79 +418,124 @@ def estimate_monthly_cost(
     credit_usd: float = 10.0,
     china_egress: bool = True,
 ) -> dict[str, Any]:
-    if not (0.0 <= hours_per_day <= 24.0):
-        raise GcpVpsError("--hours-per-day 必须在 0 到 24 之间。")
+    if not math.isfinite(hours_per_day) or not (0.0 <= hours_per_day <= 24.0):
+        raise GcpVpsError("--hours-per-day 必须是 0 到 24 之间的有限数值。")
     if disk_gb < 10:
         raise GcpVpsError("--disk-gb 不能小于 10 GiB（Debian/Ubuntu 最小系统盘要求）。")
-    if egress_gb < 0:
-        raise GcpVpsError("--egress-gb 不能为负数。")
+    if not math.isfinite(egress_gb) or egress_gb < 0:
+        raise GcpVpsError("--egress-gb 必须是非负有限数值。")
+    if not math.isfinite(credit_usd) or credit_usd < 0:
+        raise GcpVpsError("--credit 必须是非负有限数值。")
 
     tier = network_tier.upper()
     if tier not in {"STANDARD", "PREMIUM"}:
         raise GcpVpsError("--network-tier 仅支持 STANDARD 或 PREMIUM。")
-    if disk_type not in DISK_RATES_USD_PER_GIB_MONTH:
-        raise GcpVpsError(
-            f"不支持的磁盘类型 `{disk_type}`，可选: {', '.join(DISK_RATES_USD_PER_GIB_MONTH)}"
-        )
 
     preset = REGION_PRESETS.get(region)
-    if preset is None:
-        # Fallback to Asia baseline rates for unlisted regions.
-        micro_rate, small_rate = 0.0097, 0.0194
-        spot_micro_rate, spot_small_rate = 0.0050, 0.0098
-        always_free_region = region in ALWAYS_FREE_REGIONS
-    else:
-        micro_rate = preset.e2_micro_hourly_usd
-        small_rate = preset.e2_small_hourly_usd
-        spot_micro_rate = preset.spot_e2_micro_hourly_usd
-        spot_small_rate = preset.spot_e2_small_hourly_usd
-        always_free_region = preset.always_free_eligible
-
-    if machine_type == "e2-micro":
-        hourly_compute = spot_micro_rate if spot else micro_rate
-    elif machine_type == "e2-small":
-        hourly_compute = spot_small_rate if spot else small_rate
-    else:
-        raise GcpVpsError("当前估算器内置机型仅支持 `e2-micro` 和 `e2-small`。")
-
     monthly_hours = round(HOURS_PER_MONTH * (hours_per_day / 24.0), 1)
+    if preset is None or machine_type not in {"e2-micro", "e2-small"} or disk_type not in DISK_RATES_USD_PER_GIB_MONTH:
+        reasons: list[str] = []
+        if preset is None:
+            reasons.append(f"未收录区域 `{region}` 的本地报价表")
+        if machine_type not in {"e2-micro", "e2-small"}:
+            reasons.append(f"未收录机型 `{machine_type}` 的本地报价（绝不回退套用 e2-micro 价格）")
+        if disk_type not in DISK_RATES_USD_PER_GIB_MONTH:
+            reasons.append(f"未收录磁盘类型 `{disk_type}` 的本地报价")
+        return {
+            "pricing_known": False,
+            "pricing_as_of": PRICING_AS_OF,
+            "region": region,
+            "machine_type": machine_type,
+            "spot": spot,
+            "hours_per_day": hours_per_day,
+            "monthly_hours": monthly_hours,
+            "disk_gb": disk_gb,
+            "disk_type": disk_type,
+            "network_tier": tier,
+            "egress_gb": egress_gb,
+            "breakdown_usd": None,
+            "total_usd": None,
+            "credit_usd": credit_usd,
+            "remaining_credit_usd": None,
+            "within_credit": None,
+            "warnings": [
+                "无法估价：" + "；".join(reasons) + "。请前往 Google Cloud Pricing Calculator 核实实际费用，勿自动认定在赠金预算内。"
+            ],
+        }
+
+    always_free_region = preset.always_free_eligible
+    if machine_type == "e2-micro":
+        hourly_compute = preset.spot_e2_micro_hourly_usd if spot else preset.e2_micro_hourly_usd
+    else:
+        hourly_compute = preset.spot_e2_small_hourly_usd if spot else preset.e2_small_hourly_usd
+
     always_free_compute = always_free_region and machine_type == "e2-micro" and not spot
     compute_usd = 0.0 if always_free_compute else round(hourly_compute * monthly_hours, 2)
 
-    ipv4_usd = round(EXTERNAL_IPV4_HOURLY_USD * monthly_hours, 2)
+    ipv4_hourly_rate = SPOT_EXTERNAL_IPV4_HOURLY_USD if spot else EXTERNAL_IPV4_HOURLY_USD
+    ipv4_usd = round(ipv4_hourly_rate * monthly_hours, 2)
 
     billable_disk_gb = float(disk_gb)
     always_free_disk = always_free_region and disk_type == "pd-standard"
     if always_free_disk:
         billable_disk_gb = max(0.0, disk_gb - ALWAYS_FREE_DISK_GIB)
-    disk_usd = round(billable_disk_gb * DISK_RATES_USD_PER_GIB_MONTH[disk_type], 2)
+    disk_unit_rate = (
+        preset.pd_standard_monthly_usd_per_gib
+        if disk_type == "pd-standard"
+        else DISK_RATES_USD_PER_GIB_MONTH[disk_type]
+    )
+    disk_usd = round(billable_disk_gb * disk_unit_rate, 2)
 
     warnings: list[str] = []
     if tier == "STANDARD":
         over_gb = max(0.0, egress_gb - STANDARD_FREE_EGRESS_GIB)
-        egress_rate = 0.23 if china_egress else 0.085
+        egress_rate = preset.standard_egress_overage_usd_per_gib
         egress_usd = round(over_gb * egress_rate, 2)
         if over_gb > 0:
             warnings.append(
-                f"预计出站 {egress_gb:.0f} GiB 超过 Standard Tier 每账号每月 200 GiB 免费额度，超额部分将按高阶梯计费。"
+                f"预计出站 {egress_gb:.0f} GiB 超过 Standard Tier 每结算账号每月 200 GiB 免费额度，"
+                f"超出 {over_gb:.0f} GiB 按来源区 `{region}` 首档约 {egress_rate:.3f} USD/GiB 估算。"
+            )
+        if egress_gb > STANDARD_EGRESS_TIER1_CAP_GIB:
+            warnings.append(
+                "预计出站超过 10 TiB（10,240 GiB）：本地估算保守沿用 0–10 TiB 首档单价，10 TiB 以上阶梯优惠价请以 Google Cloud Pricing Calculator 为准。"
             )
     else:
-        over_gb = max(0.0, egress_gb - PREMIUM_FREE_EGRESS_GIB)
-        egress_rate = 0.23 if china_egress else 0.12
+        if china_egress:
+            over_gb = egress_gb  # Always Free 1 GiB excludes China and Australia
+            egress_rate = 0.23
+            warnings.append(
+                "选择了 PREMIUM 网络层级：发往中国大陆不含 1 GiB 免费额度，自第 1 字节起首档约 0.23 USD/GiB，极易耗尽赠金。"
+            )
+        else:
+            over_gb = max(0.0, egress_gb - PREMIUM_WORLDWIDE_FREE_EGRESS_GIB)
+            egress_rate = 0.12
+            warnings.append(
+                "选择了 PREMIUM 网络层级：不含 Standard 200 GiB 免费出站额度，建议改用 STANDARD。"
+            )
+        if egress_gb > STANDARD_EGRESS_TIER1_CAP_GIB:
+            warnings.append(
+                "预计出站超过 10 TiB：本地估算保守沿用首档单价，大流量阶梯价请以 Google Cloud Pricing Calculator 为准。"
+            )
         egress_usd = round(over_gb * egress_rate, 2)
-        warnings.append(
-            "选择了 PREMIUM 网络层级：仅含 1 GiB 免费额度，发往中国大陆约 0.23 USD/GiB，极易耗尽赠金。"
-        )
 
+    if spot:
+        warnings.append(
+            "注意：Spot / 抢占式实例在 Google Cloud 开发者赠金标准排除项中，可能无法用 Google One 每月赠金抵扣（故不计算赠金结余），且不享受 Always Free；在用外部 IPv4 按 Spot 费率 0.0025 USD/小时估算。"
+        )
     if disk_type != "pd-standard":
         warnings.append(f"磁盘类型为 {disk_type}，建议改用 pd-standard 以压低固定存储开支。")
     if always_free_region and machine_type == "e2-micro" and not spot:
-        warnings.append("美区 Always Free 免 1 台 e2-micro 算力与 30 GiB 标准盘，但外部 IPv4 仍按 0.005 USD/小时计费。")
+        warnings.append(
+            "美区三地（us-west1/us-central1/us-east1）按结算账号合计共享 1 台非抢占式 e2-micro 算力与 30 GB-月标准盘额度，但外部 IPv4 仍按 0.005 USD/小时计费。"
+        )
 
     total_usd = round(compute_usd + ipv4_usd + disk_usd + egress_usd, 2)
-    remaining_usd = round(credit_usd - total_usd, 2)
+    remaining_usd = None if spot else round(credit_usd - total_usd, 2)
 
     return {
+        "pricing_known": True,
+        "pricing_as_of": PRICING_AS_OF,
         "region": region,
         "machine_type": machine_type,
         "spot": spot,
@@ -466,9 +556,18 @@ def estimate_monthly_cost(
         "total_usd": total_usd,
         "credit_usd": credit_usd,
         "remaining_credit_usd": remaining_usd,
-        "within_credit": total_usd <= credit_usd,
+        "within_credit": (total_usd <= credit_usd) if not spot else None,
         "warnings": warnings,
     }
+
+
+def _extract_policy_region_and_name(policy_ref: str, fallback_region: str = "") -> tuple[str, str]:
+    """Parse region and name from a GCP resourcePolicy URL or bare name."""
+    name = extract_tail(policy_ref)
+    m = re.search(r"/regions/([^/]+)/resourcePolicies/([^/]+)$", policy_ref or "")
+    if m:
+        return m.group(1), m.group(2)
+    return fallback_region, name
 
 
 def normalize_instance(raw: dict[str, Any]) -> dict[str, Any]:
@@ -491,17 +590,39 @@ def normalize_instance(raw: dict[str, Any]) -> dict[str, Any]:
 
     boot_disk_gb: int | None = None
     boot_disk_name: str | None = None
+    boot_disk_auto_delete: bool | None = None
+    attached_disks: list[dict[str, Any]] = []
     for disk in raw.get("disks") or []:
-        if disk.get("boot"):
-            size_raw = disk.get("diskSizeGb")
-            boot_disk_gb = int(size_raw) if size_raw is not None else None
-            boot_disk_name = extract_tail(disk.get("source", ""))
-            break
+        size_raw = disk.get("diskSizeGb")
+        size_gb = int(size_raw) if size_raw is not None else None
+        disk_name = extract_tail(disk.get("source", "")) or disk.get("deviceName", "")
+        is_boot = bool(disk.get("boot"))
+        auto_del = bool(disk["autoDelete"]) if "autoDelete" in disk else None
+        attached_disks.append(
+            {
+                "name": disk_name,
+                "device_name": disk.get("deviceName", ""),
+                "boot": is_boot,
+                "size_gb": size_gb,
+                "auto_delete": auto_del,
+            }
+        )
+        if is_boot and boot_disk_name is None:
+            boot_disk_gb = size_gb
+            boot_disk_name = disk_name
+            boot_disk_auto_delete = auto_del
 
     labels = raw.get("labels") or {}
-    policies = [extract_tail(p) for p in (raw.get("resourcePolicies") or [])]
+    raw_policies = list(raw.get("resourcePolicies") or [])
+    policies = [extract_tail(p) for p in raw_policies]
+    resource_policies = []
+    for p in raw_policies:
+        p_reg, p_name = _extract_policy_region_and_name(p, fallback_region=region)
+        resource_policies.append({"region": p_reg, "name": p_name, "raw": p})
+    tags = list((raw.get("tags") or {}).get("items") or [])
 
     return {
+        "id": str(raw.get("id", "")),
         "name": raw.get("name", ""),
         "zone": zone,
         "region": region,
@@ -512,7 +633,11 @@ def normalize_instance(raw: dict[str, Any]) -> dict[str, Any]:
         "network_tier": network_tier,
         "boot_disk_gb": boot_disk_gb,
         "boot_disk_name": boot_disk_name,
+        "boot_disk_auto_delete": boot_disk_auto_delete,
+        "disks": attached_disks,
+        "tags": tags,
         "schedules": policies,
+        "resource_policies": resource_policies,
         "managed": labels.get(MANAGED_LABEL_KEY) == MANAGED_LABEL_VALUE,
     }
 
@@ -535,7 +660,7 @@ def analyze_audit(
                 "severity": "HIGH",
                 "code": "SCHEDULE_IAM_MISSING",
                 "resource": "compute-service-agent",
-                "message": "已有实例挂载了定时开关机策略，但 Compute Engine Service Agent 尚未授予 `roles/compute.instanceAdmin.v1`，到点时会静默失效！请运行 `python gcpvps.py schedule grant-iam`。",
+                "message": "已有实例挂载了定时开关机策略，但 Compute Engine Service Agent 尚未授予 `compute.instances.start`/`stop` 权限，到点时会静默失效！请运行 `python gcpvps.py schedule grant-iam` 查看最小权限自定义角色或管理员授权命令。",
             }
         )
     for inst in norm_instances:
@@ -616,7 +741,7 @@ def analyze_audit(
                     "severity": "LOW",
                     "code": "STATIC_IP_IN_USE",
                     "resource": f"{a_name} ({a_region}, {a_ip})",
-                    "message": "实例绑定了静态外部 IPv4；一旦实例关机，该静态 IP 将按闲置价（0.01 USD/小时）计费。建议改用临时 IP。",
+                    "message": "实例绑定了静态外部 IPv4；即使实例关机，只要仍绑定着机器就会继续按 0.005 USD/小时收费，若解绑或删机后未释放（RESERVED）则会涨到 0.01 USD/小时。建议改用临时 IP。",
                 }
             )
 
@@ -660,41 +785,147 @@ def resolve_instance_zone(runner: GcloudRunner, name: str, zone: str | None) -> 
     return matches[0]["zone"]
 
 
+def _preview_cmd(runner: GcloudRunner, args: Sequence[str], *, include_project: bool = True) -> list[str]:
+    """Build preview command that matches the exact gcloud argv including --project."""
+    cmd = ["gcloud", *args]
+    if include_project and runner.project and "--project" not in args and not any(
+        a.startswith("--project=") for a in args
+    ):
+        cmd.append(f"--project={runner.project}")
+    return cmd
+
+
+def _probe_tcp(host: str, port: int, timeout: float) -> tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"{host}:{port}"
+    except OSError as exc:
+        return False, client_tools.sanitize_text(str(exc))
+
+
+def _probe_http_proxy_connect(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    timeout: float,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+) -> tuple[bool, str]:
+    """Verify an HTTP/HTTPS proxy can actually CONNECT-forward to target_host:target_port.
+    Never returns or logs proxy credentials.
+    """
+    try:
+        with socket.create_connection((proxy_host, proxy_port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            req_lines = [
+                f"CONNECT {target_host}:{target_port} HTTP/1.1",
+                f"Host: {target_host}:{target_port}",
+                "Proxy-Connection: Keep-Alive",
+            ]
+            if username is not None:
+                raw_cred = f"{urllib.parse.unquote(username)}:{urllib.parse.unquote(password or '')}".encode("utf-8")
+                b64 = base64.b64encode(raw_cred).decode("ascii")
+                req_lines.append(f"Proxy-Authorization: Basic {b64}")
+            req_lines.extend(["", ""])
+            sock.sendall("\r\n".join(req_lines).encode("ascii"))
+            resp = sock.recv(512).decode("latin-1", errors="replace")
+            first_line = resp.splitlines()[0].strip() if resp else ""
+            parts = first_line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                code = int(parts[1])
+                if 200 <= code < 300:
+                    return True, f"HTTP {code}"
+                return False, f"代理拒绝转发（{first_line[:60]}）"
+            return False, "代理未返回有效 HTTP CONNECT 响应"
+    except OSError as exc:
+        return False, client_tools.sanitize_text(str(exc))
+
+
 def check_google_api_reachability(
     host: str = "oauth2.googleapis.com",
     port: int = 443,
     timeout: float = 4.0,
 ) -> tuple[bool, str]:
-    """Quick check whether the current environment can reach Google Cloud endpoints."""
-    # If an explicit proxy is configured, test reachability to the proxy host/port first
+    """Verify actual timed connectivity to configured proxy (including HTTP CONNECT forwarding)
+    or Google API endpoint. Never echoes proxy credentials in output.
+    """
     for env_key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
         raw = os.environ.get(env_key, "").strip()
         if raw:
-            return True, f"已配置终端代理 {env_key}={raw}"
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True, f"可直连 {host}:{port}"
-    except OSError as exc:
-        local_proxy = client_tools._detect_active_local_proxy()
-        if local_proxy:
-            return True, f"系统代理已开启 ({local_proxy})，注意终端子进程可能需要代理/TUN 支持"
-        return False, f"无法连接 {host}:{port} ({exc})"
+            safe_url = client_tools.redact_proxy_url(raw)
+            candidate = raw if "://" in raw else f"http://{raw}"
+            try:
+                parsed = urllib.parse.urlsplit(candidate)
+                p_host = parsed.hostname
+                p_scheme = (parsed.scheme or "http").lower()
+                p_port = parsed.port or (443 if p_scheme == "https" else 80)
+            except ValueError:
+                return False, f"终端代理 {env_key} 格式无效（已脱敏）"
+            if not p_host:
+                return False, f"终端代理 {env_key} 缺少主机地址（已脱敏）"
+            ok, err = _probe_tcp(p_host, p_port, timeout)
+            if not ok:
+                return False, f"终端代理 {env_key} ({safe_url}) 无法连通 ({err})"
+            if p_scheme in {"http", "https"}:
+                fwd_ok, fwd_detail = _probe_http_proxy_connect(
+                    p_host,
+                    p_port,
+                    host,
+                    port,
+                    timeout,
+                    username=parsed.username,
+                    password=parsed.password,
+                )
+                if not fwd_ok:
+                    return False, f"终端代理 {env_key} ({safe_url}) 端口可达但无法转发至 {host}:{port} ({fwd_detail})"
+                return True, f"终端代理 {env_key} ({safe_url}) 可正常转发至 {host}:{port} ({fwd_detail})"
+            return True, f"已配置终端代理 {env_key} ({safe_url}) 且代理端口可达"
+
+    ok, err = _probe_tcp(host, port, timeout)
+    if ok:
+        return True, f"可直连 {host}:{port}"
+
+    local_proxy = client_tools._detect_active_local_proxy()
+    if local_proxy:
+        candidate = local_proxy if "://" in local_proxy else f"http://{local_proxy}"
+        parsed = urllib.parse.urlsplit(candidate)
+        if parsed.hostname and parsed.port:
+            p_ok, p_err = _probe_tcp(parsed.hostname, parsed.port, timeout)
+            if p_ok:
+                fwd_ok, fwd_detail = _probe_http_proxy_connect(
+                    parsed.hostname, parsed.port, host, port, timeout
+                )
+                if fwd_ok:
+                    return True, f"系统代理 ({local_proxy}) 可转发至 {host}:{port}，注意终端子进程可能需设置 HTTPS_PROXY 或开启 TUN"
+                return False, f"无法直连 {host}:{port}，系统代理 ({local_proxy}) 端口可达但转发失败 ({fwd_detail})"
+            return False, f"无法直连 {host}:{port}，且系统代理 ({local_proxy}) 不可达 ({p_err})"
+    return False, f"无法连接 {host}:{port} ({err})"
 
 
 def check_service_agent_iam(runner: GcloudRunner, project: str) -> dict[str, Any]:
-    """Check whether Compute Engine Service Agent has instanceAdmin.v1 (or equivalent)."""
+    """Check whether Compute Engine Service Agent has a known start/stop role.
+    Uses strict exact role allowlist only (never guesses by substring match).
+    """
     proj_info = runner.run_json(["projects", "describe", project], include_project=False, check=False)
     if not isinstance(proj_info, dict) or not proj_info.get("projectNumber"):
-        return {"status": "WARN", "granted": None, "detail": "无法获取 projectNumber，跳过 Service Agent IAM 检查"}
+        return {
+            "status": "UNKNOWN",
+            "granted": None,
+            "detail": "无法获取 projectNumber，Service Agent 启停权限状态未知",
+            "fix": "请确认具备 resourcemanager.projects.get 权限，或在控制台手动核验 Compute Engine Service Agent 权限",
+        }
     project_number = str(proj_info["projectNumber"])
     member = f"serviceAccount:service-{project_number}@compute-system.iam.gserviceaccount.com"
     policy = runner.run_json(["projects", "get-iam-policy", project], include_project=False, check=False)
     if not isinstance(policy, dict):
         return {
-            "status": "WARN",
+            "status": "UNKNOWN",
             "granted": None,
             "member": member,
-            "detail": "无权读取项目 IAM 策略（可能缺少 resourcemanager.projects.getIamPolicy 权限）",
+            "detail": "无权读取项目 IAM 策略，无法确认 Service Agent 是否具备启停权限",
+            "fix": "请由项目管理员在控制台核验该 Service Agent 是否具备 compute.instances.start 与 compute.instances.stop 权限",
         }
     accepted_roles = {
         "roles/compute.instanceAdmin.v1",
@@ -704,11 +935,24 @@ def check_service_agent_iam(runner: GcloudRunner, project: str) -> dict[str, Any
         "roles/owner",
     }
     granted_roles: list[str] = []
+    custom_roles: list[str] = []
+    conditional_roles: list[str] = []
     for binding in policy.get("bindings") or []:
         role = binding.get("role", "")
         members = binding.get("members") or []
-        if member in members and (role in accepted_roles or "instance" in role.lower()):
-            granted_roles.append(role)
+        if member not in members:
+            continue
+        has_condition = bool(binding.get("condition"))
+        if role in accepted_roles:
+            if has_condition:
+                conditional_roles.append(role)
+            else:
+                granted_roles.append(role)
+        elif role.startswith("projects/") or role.startswith("organizations/"):
+            custom_roles.append(role)
+        elif has_condition:
+            conditional_roles.append(role)
+
     if granted_roles:
         return {
             "status": "OK",
@@ -717,13 +961,23 @@ def check_service_agent_iam(runner: GcloudRunner, project: str) -> dict[str, Any
             "roles": granted_roles,
             "detail": f"{member} 已具备 {', '.join(granted_roles)}",
         }
+    if custom_roles or conditional_roles:
+        extra = ", ".join(custom_roles + conditional_roles)
+        return {
+            "status": "UNKNOWN",
+            "granted": None,
+            "member": member,
+            "roles": custom_roles + conditional_roles,
+            "detail": f"{member} 绑定了自定义或条件角色（{extra}），无法仅凭角色名判定是否含 compute.instances.start/stop，请在控制台或首次触发日志中复核",
+            "fix": "确认该自定义/条件角色包含 compute.instances.start 与 compute.instances.stop，并在首次定时触发后核对云端审计日志",
+        }
     return {
-        "status": "WARN",
+        "status": "FAIL",
         "granted": False,
         "member": member,
         "roles": [],
-        "detail": f"{member} 尚未授予 roles/compute.instanceAdmin.v1（挂定时开关机后会静默失效）",
-        "fix": "python gcpvps.py schedule grant-iam",
+        "detail": f"{member} 尚未授予启停实例所需权限（挂定时开关机后会静默失效）",
+        "fix": "运行 `python gcpvps.py schedule grant-iam` 查看最小权限自定义角色或管理员授权命令",
     }
 
 
@@ -732,19 +986,30 @@ def check_region_quotas(runner: GcloudRunner, region: str) -> dict[str, Any]:
     info = runner.run_json(["compute", "regions", "describe", region], check=False)
     if not isinstance(info, dict):
         return {
-            "status": "WARN",
+            "status": "UNKNOWN",
             "region": region,
-            "detail": f"无法查询区域 `{region}` 配额（请确认地区名拼写正确且 Compute Engine API 已启用）",
+            "detail": f"无法查询区域 `{region}` 配额（请确认地区名拼写正确、Compute Engine API 已启用且具备读取权限）",
+            "fix": "检查区域拼写与 compute.regions.get 权限后重试",
         }
-    quotas = {q.get("metric"): q for q in (info.get("quotas") or [])}
+    quotas = {q.get("metric"): q for q in (info.get("quotas") or []) if isinstance(q, dict)}
+    required_metrics = ("CPUS", "IN_USE_ADDRESSES")
+    missing_metrics: list[str] = []
     issues: list[str] = []
     summary_parts: list[str] = []
-    for metric in ("CPUS", "IN_USE_ADDRESSES"):
+    for metric in required_metrics:
         q = quotas.get(metric)
-        if not q:
+        if not q or q.get("limit") is None or q.get("usage") is None:
+            missing_metrics.append(metric)
             continue
-        limit = float(q.get("limit", 0))
-        usage = float(q.get("usage", 0))
+        try:
+            limit = float(q["limit"])
+            usage = float(q["usage"])
+        except (TypeError, ValueError):
+            missing_metrics.append(metric)
+            continue
+        if not (math.isfinite(limit) and math.isfinite(usage)):
+            missing_metrics.append(metric)
+            continue
         remaining = limit - usage
         summary_parts.append(f"{metric} 剩余 {remaining:.0f}/{limit:.0f}")
         if remaining < 1.0:
@@ -756,10 +1021,17 @@ def check_region_quotas(runner: GcloudRunner, region: str) -> dict[str, Any]:
             "detail": f"区域 `{region}` 配额不足：{'; '.join(issues)}",
             "fix": "新账号/未完成结算验证可能出现区域 IPv4 或 CPU 配额为 0；请先核实结算状态、换其他区域或到 IAM & Admin -> Quotas 申请提额",
         }
+    if missing_metrics:
+        return {
+            "status": "UNKNOWN",
+            "region": region,
+            "detail": f"区域 `{region}` 配额返回不完整，缺少必需指标：{', '.join(missing_metrics)}",
+            "fix": "请检查 compute.regions.get 权限或在 Google Cloud Console -> IAM & Admin -> Quotas 手动核验该区 CPUS 与 IN_USE_ADDRESSES 配额",
+        }
     return {
         "status": "OK",
         "region": region,
-        "detail": f"区域 `{region}` 配额充足（{', '.join(summary_parts) or '已校验'}）",
+        "detail": f"区域 `{region}` 配额充足（{', '.join(summary_parts)}）",
     }
 
 
@@ -856,8 +1128,9 @@ def cmd_doctor(
         checks.append(
             {
                 "name": "billing_enabled",
-                "status": "WARN",
-                "detail": "无法通过 CLI 查询结算状态（可能缺少 billing.resourceAssociations.list 权限，属正常现象）",
+                "status": "UNKNOWN",
+                "detail": "无法通过 CLI 读取结算状态（可能缺少 billing.resourceAssociations.list 权限，需人工在控制台确认）",
+                "fix": f"打开 https://console.cloud.google.com/billing/linkedaccount?project={project} 人工核实已绑定含赠金的结算账号",
             }
         )
 
@@ -879,7 +1152,7 @@ def cmd_doctor(
             }
         )
 
-    ok = all(c["status"] != "FAIL" for c in checks)
+    ok = all(c["status"] == "OK" for c in checks)
     return {"ok": ok, "project": project, "checks": checks}
 
 
@@ -889,7 +1162,9 @@ def cmd_preflight(
     *,
     network_checker: Callable[[], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
-    """Comprehensive eligibility & prerequisite check before provisioning or scheduling."""
+    """Comprehensive eligibility & prerequisite check before provisioning or scheduling.
+    Distinguishes OK / FAIL / UNKNOWN; any required gate that is FAIL or UNKNOWN blocks ready_to_provision.
+    """
     base = cmd_doctor(runner, args, network_checker=network_checker)
     checks: list[dict[str, Any]] = list(base["checks"])
     project = base.get("project")
@@ -910,7 +1185,7 @@ def cmd_preflight(
             checks.append(
                 {
                     "name": f"region_quota({args.region})",
-                    "status": "WARN",
+                    "status": "UNKNOWN",
                     "detail": "Compute Engine API 尚未启用，暂无法查询区域配额",
                     "fix": "先启用 API 后再检查区域配额",
                 }
@@ -919,8 +1194,8 @@ def cmd_preflight(
     if project and (args.for_schedule or compute_ok):
         iam_res = check_service_agent_iam(runner, project)
         status = iam_res["status"]
-        if args.for_schedule and iam_res.get("granted") is False:
-            status = "FAIL"
+        if not args.for_schedule and status == "FAIL":
+            status = "WARN"  # Only advisory when user is not configuring schedules
         checks.append(
             {
                 "name": "schedule_service_agent_iam",
@@ -930,16 +1205,34 @@ def cmd_preflight(
             }
         )
 
-    client_info = client_tools.detect_local_clients()
-    checks.append(
-        {
-            "name": "local_client_status",
-            "status": "OK" if client_info["has_existing_client"] else "WARN",
-            "detail": client_info["advice"],
-        }
-    )
+    if not getattr(args, "skip_client_detect", False):
+        client_info = client_tools.detect_local_clients()
+        checks.append(
+            {
+                "name": "local_client_status",
+                "status": "OK" if client_info["has_existing_client"] else "INFO",
+                "detail": client_info["advice"],
+            }
+        )
 
-    blockers = [c for c in checks if c["status"] == "FAIL"]
+    required_names = {
+        "google_network",
+        "gcloud_cli",
+        "gcloud_auth",
+        "active_project",
+        "billing_enabled",
+        "compute_api",
+    }
+    if args.region:
+        required_names.add(f"region_quota({args.region})")
+    if args.for_schedule:
+        required_names.add("schedule_service_agent_iam")
+
+    blockers = [
+        c
+        for c in checks
+        if c["name"] in required_names and c["status"] in {"FAIL", "UNKNOWN"}
+    ]
     return {
         "ok": len(blockers) == 0,
         "ready_to_provision": len(blockers) == 0,
@@ -948,8 +1241,8 @@ def cmd_preflight(
         "checks": checks,
         "blockers_count": len(blockers),
         "user_reminders": [
-            "确认已在同一 Google 账号下领取 Google One AI 赠金并绑定到当前项目的结算账号（AI Pro 10 刀/月，Ultra 40/100 刀/月）。",
-            "确认已清楚 GCP 预算提醒默认只发邮件、不会自动停机；Standard Tier 每月 200 GiB 出站为全账号跨区共享。",
+            "确认已在同一 Google 账号下加入 Google Developer Program、到 https://me.developers.google.com/benefits 领取每月赠金并勾选自动应用到当前结算账号（Spot/抢占式实例在赠金标准排除项中）。",
+            "确认已清楚 GCP 普通预算提醒不会自动停机、支出上限也不会暂停已有计算/存储开销；Standard Tier 每月 200 GiB 出站为全账号跨区共享。",
         ],
     }
 
@@ -990,9 +1283,14 @@ def cmd_set_project(runner: GcloudRunner, args: argparse.Namespace) -> dict[str,
 def cmd_enable_api(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     gcloud_args = ["services", "enable", "compute.googleapis.com"]
     if args.dry_run:
-        return {"dry_run": True, "service": "compute.googleapis.com", "command": ["gcloud", *gcloud_args]}
+        return {
+            "dry_run": True,
+            "project": runner.project,
+            "service": "compute.googleapis.com",
+            "command": _preview_cmd(runner, gcloud_args),
+        }
     runner.run(gcloud_args)
-    return {"dry_run": False, "service": "compute.googleapis.com", "enabled": True}
+    return {"dry_run": False, "project": runner.project, "service": "compute.googleapis.com", "enabled": True}
 
 
 def cmd_presets(_runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]:
@@ -1037,6 +1335,7 @@ def build_create_args(
     tags: str | None,
     allow_premium: bool,
     allow_non_standard_disk: bool,
+    attach_default_sa: bool = False,
 ) -> tuple[list[str], str, str]:
     validate_instance_name(name)
     resolved_region, resolved_zone = resolve_zone(region, zone)
@@ -1069,6 +1368,8 @@ def build_create_args(
         f"--labels={MANAGED_LABEL_KEY}={MANAGED_LABEL_VALUE}",
         "--format=json",
     ]
+    if not attach_default_sa:
+        gcloud_args.extend(["--no-service-account", "--no-scopes"])
     if spot:
         gcloud_args.extend(
             ["--provisioning-model=SPOT", "--instance-termination-action=STOP"]
@@ -1081,6 +1382,16 @@ def build_create_args(
 
 
 def cmd_create(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    project = _resolve_active_project(runner) if runner.project or not args.dry_run else runner.project
+    if not project:
+        # Try to read default project for accurate dry-run preview without hard-failing offline tests
+        if runner.find_binary():
+            res = runner.run(["config", "get-value", "project"], include_project=False, check=False)
+            val = res.stdout.strip()
+            if val and val != "(unset)":
+                runner.project = val
+                project = val
+
     gcloud_args, resolved_region, resolved_zone = build_create_args(
         name=args.name,
         region=args.region,
@@ -1096,48 +1407,86 @@ def cmd_create(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]
         tags=args.tags,
         allow_premium=args.allow_premium,
         allow_non_standard_disk=args.allow_non_standard_disk,
+        attach_default_sa=getattr(args, "attach_default_sa", False),
     )
 
     est_16h = estimate_monthly_cost(
         region=resolved_region,
-        machine_type=args.machine_type if args.machine_type in {"e2-micro", "e2-small"} else "e2-micro",
+        machine_type=args.machine_type,
         hours_per_day=16.0,
         disk_gb=args.disk_gb,
-        disk_type=args.disk_type if args.disk_type in DISK_RATES_USD_PER_GIB_MONTH else "pd-standard",
+        disk_type=args.disk_type,
         spot=args.spot,
         network_tier=args.network_tier,
     )
     est_24h = estimate_monthly_cost(
         region=resolved_region,
-        machine_type=args.machine_type if args.machine_type in {"e2-micro", "e2-small"} else "e2-micro",
+        machine_type=args.machine_type,
         hours_per_day=24.0,
         disk_gb=args.disk_gb,
-        disk_type=args.disk_type if args.disk_type in DISK_RATES_USD_PER_GIB_MONTH else "pd-standard",
+        disk_type=args.disk_type,
         spot=args.spot,
         network_tier=args.network_tier,
     )
+    if est_16h["pricing_known"] and est_24h["pricing_known"]:
+        est_summary: dict[str, Any] | None = {
+            "16h_per_day": est_16h["total_usd"],
+            "24h_per_day": est_24h["total_usd"],
+            "pricing_as_of": PRICING_AS_OF,
+        }
+    else:
+        est_summary = None
 
+    preview_cmd = _preview_cmd(runner, gcloud_args)
     if args.dry_run:
         return {
             "dry_run": True,
+            "project": project,
             "region": resolved_region,
             "zone": resolved_zone,
-            "command": ["gcloud", *gcloud_args],
-            "estimated_monthly_usd": {
-                "16h_per_day": est_16h["total_usd"],
-                "24h_per_day": est_24h["total_usd"],
-            },
+            "command": preview_cmd,
+            "pricing_known": est_summary is not None,
+            "estimated_monthly_usd": est_summary,
+            "warnings": est_16h.get("warnings") or [],
         }
+
+    # Pre-check idempotency (fail closed on permission/network errors to avoid blind duplicate billing)
+    desc_res = runner.run(
+        ["compute", "instances", "describe", args.name, f"--zone={resolved_zone}", "--format=json"],
+        check=False,
+    )
+    if desc_res.returncode == 0:
+        existing: Any = None
+        if desc_res.stdout.strip():
+            try:
+                existing = json.loads(desc_res.stdout)
+            except json.JSONDecodeError:
+                existing = None
+        if isinstance(existing, dict) and existing.get("name") == args.name:
+            raise GcpVpsError(
+                f"实例 `{args.name}`（ID={existing.get('id', '?')}）已存在于 `{resolved_zone}`（项目 `{project}`），已中止避免重复建机。"
+            )
+    else:
+        err_low = (desc_res.stderr or desc_res.stdout or "").lower()
+        is_not_found = any(
+            marker in err_low
+            for marker in ("was not found", "not_found", "not found", "does not exist", "http 404", " 404")
+        )
+        if not is_not_found:
+            safe_err = client_tools.sanitize_text((desc_res.stderr or desc_res.stdout or "").strip())
+            raise GcpVpsError(
+                f"建机前查重失败（无法确认 `{resolved_zone}` 是否已有同名实例 `{args.name}`，已安全中止避免重复建机）：\n{safe_err[:350]}"
+            )
 
     created = runner.run_json(gcloud_args)
     inst = normalize_instance(created[0]) if isinstance(created, list) and created else {}
     return {
         "dry_run": False,
+        "project": project,
         "instance": inst,
-        "estimated_monthly_usd": {
-            "16h_per_day": est_16h["total_usd"],
-            "24h_per_day": est_24h["total_usd"],
-        },
+        "pricing_known": est_summary is not None,
+        "estimated_monthly_usd": est_summary,
+        "warnings": est_16h.get("warnings") or [],
     }
 
 
@@ -1149,76 +1498,222 @@ def cmd_list(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     return {"instances": items}
 
 
+def _require_managed_instance(
+    runner: GcloudRunner,
+    name: str,
+    zone: str,
+    *,
+    allow_unmanaged: bool = False,
+    action_label: str = "操作",
+) -> dict[str, Any]:
+    """Describe target instance and enforce managed-label isolation unless allow_unmanaged=True."""
+    described = runner.run_json(
+        ["compute", "instances", "describe", name, f"--zone={zone}"],
+        check=False,
+    )
+    norm_target = (
+        normalize_instance(described)
+        if isinstance(described, dict) and described.get("name")
+        else None
+    )
+    if norm_target is None:
+        raise GcpVpsError(f"未在 `{zone}` 找到实例 `{name}`（或无权读取实例详情），无法执行{action_label}。")
+    if not norm_target["managed"] and not allow_unmanaged:
+        raise GcpVpsError(
+            f"安全护栏已拦截：实例 `{name}`（ID={norm_target['id'] or '?'}，{zone}）"
+            f"不带 `{MANAGED_LABEL_KEY}={MANAGED_LABEL_VALUE}` 托管标签。"
+            f"如确需对非托管实例执行{action_label}，请核对后显式追加 `--allow-unmanaged`。"
+        )
+    return norm_target
+
+
+def _list_instance_schedule_keys(
+    runner: GcloudRunner,
+    *,
+    strict: bool = True,
+) -> set[tuple[str, str]] | None:
+    """Return {(region, name)} for genuine instanceSchedulePolicy resource policies only."""
+    raw = runner.run_json(["compute", "resource-policies", "list"], check=strict)
+    if raw is None or not isinstance(raw, list):
+        return None
+    keys: set[tuple[str, str]] = set()
+    for p in raw:
+        if not isinstance(p, dict) or not isinstance(p.get("instanceSchedulePolicy"), dict):
+            continue
+        p_name = p.get("name", "")
+        p_region = extract_tail(p.get("region", ""))
+        if p_name:
+            keys.add((p_region, p_name))
+    return keys
+
+
 def cmd_lifecycle(
     runner: GcloudRunner, args: argparse.Namespace, action: str
 ) -> dict[str, Any]:
     zone = resolve_instance_zone(runner, args.instance, args.zone)
+    action_labels = {"start": "开机", "stop": "关机", "delete": "删除"}
+    norm_target = _require_managed_instance(
+        runner,
+        args.instance,
+        zone,
+        allow_unmanaged=getattr(args, "allow_unmanaged", False),
+        action_label=action_labels.get(action, action),
+    )
+
+    keep_all_disks = getattr(args, "keep_all_disks", False)
+    keep_boot_disk = getattr(args, "keep_boot_disk", False)
+
     gcloud_args = ["compute", "instances", action, args.instance, f"--zone={zone}"]
     if action == "delete":
+        if keep_all_disks:
+            gcloud_args.append("--keep-disks=all")
+        elif keep_boot_disk:
+            gcloud_args.append("--keep-disks=boot")
         gcloud_args.append("--quiet")
 
+    disk_preview: list[dict[str, Any]] = []
+    data_disks_at_risk: list[str] = []
+    if action == "delete":
+        for d in norm_target.get("disks") or []:
+            is_boot = bool(d.get("boot"))
+            auto_del = d.get("auto_delete")
+            if keep_all_disks:
+                will_delete: bool | None = False
+            elif keep_boot_disk and is_boot:
+                will_delete = False
+            else:
+                will_delete = auto_del
+            entry = {
+                "name": d.get("name"),
+                "device_name": d.get("device_name"),
+                "boot": is_boot,
+                "size_gb": d.get("size_gb"),
+                "auto_delete": auto_del,
+                "will_delete": will_delete,
+            }
+            disk_preview.append(entry)
+            if not is_boot and will_delete is True:
+                data_disks_at_risk.append(
+                    f"{d.get('name') or d.get('device_name') or '?'} ({d.get('size_gb') or '?'} GiB, autoDelete=True)"
+                )
+
+    preview_cmd = _preview_cmd(runner, gcloud_args)
     if args.dry_run:
-        return {
+        out: dict[str, Any] = {
             "dry_run": True,
+            "project": runner.project,
             "action": action,
             "instance": args.instance,
+            "instance_id": norm_target["id"],
+            "managed": norm_target["managed"],
             "zone": zone,
-            "command": ["gcloud", *gcloud_args],
+            "command": preview_cmd,
         }
+        if action == "delete":
+            out["boot_disk_name"] = norm_target["boot_disk_name"]
+            out["boot_disk_auto_delete"] = (
+                False if (keep_boot_disk or keep_all_disks) else norm_target["boot_disk_auto_delete"]
+            )
+            out["attached_disks"] = disk_preview
+            out["data_disks_at_risk"] = data_disks_at_risk
+            if keep_all_disks:
+                note = "已指定 --keep-all-disks：删除实例后将保留全部挂载磁盘（持续按月收磁盘费）。"
+            elif keep_boot_disk:
+                note = "已指定 --keep-boot-disk：将保留启动盘（持续按月收磁盘费）。"
+                if data_disks_at_risk:
+                    note += (
+                        f" 警告：以下额外挂载的数据盘仍标记 autoDelete=True 且会被一并删除：{', '.join(data_disks_at_risk)}！"
+                        "如需保留全部磁盘请改用 `--keep-all-disks`。"
+                    )
+            else:
+                note = "默认随实例一并删除所有标记 autoDelete=True 的磁盘，数据不可恢复；如需保留启动盘请加 `--keep-boot-disk`，保留全部磁盘请加 `--keep-all-disks`。"
+                if data_disks_at_risk:
+                    note += f" 高危提示：包含额外数据盘 {', '.join(data_disks_at_risk)} 将被一并永久删除！"
+            out["note"] = note
+        return out
+
+    if action == "delete" and not getattr(args, "confirm_delete", False):
+        disk_hints = [
+            f"{'启动盘' if d['boot'] else '数据盘'} `{d['name']}` ({d['size_gb'] or '?'}GiB, willDelete={d['will_delete']})"
+            for d in disk_preview
+        ]
+        disk_summary = "、".join(disk_hints) if disk_hints else "关联磁盘"
+        extra_risk = (
+            f"\n⚠️ 额外数据盘删除警告：{', '.join(data_disks_at_risk)} 将被一并永久删除（`--keep-boot-disk` 不保护数据盘，需 `--keep-all-disks`）。"
+            if data_disks_at_risk
+            else ""
+        )
+        raise GcpVpsError(
+            f"删除拦截（需二次确认）：即将永久删除项目 `{runner.project or '(default)'}` 中 `{zone}` 的实例 "
+            f"`{args.instance}`（ID={norm_target['id'] or '?'}，磁盘：{disk_summary}）。{extra_risk}\n"
+            "请先用 `--dry-run` 核对全部挂载磁盘无误后，再显式追加 `--confirm-delete` 执行。"
+        )
 
     runner.run(gcloud_args)
     info: dict[str, Any] = {
         "dry_run": False,
+        "project": runner.project,
         "action": action,
         "instance": args.instance,
+        "instance_id": norm_target["id"],
         "zone": zone,
     }
     if action == "start":
-        described = runner.run_json(
+        described_after = runner.run_json(
             ["compute", "instances", "describe", args.instance, f"--zone={zone}"],
             check=False,
         )
-        if isinstance(described, dict):
-            info["instance_info"] = normalize_instance(described)
+        if isinstance(described_after, dict):
+            info["instance_info"] = normalize_instance(described_after)
     return info
 
 
 def cmd_switch_region(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
-    target_region, target_zone = resolve_zone(args.target_region, args.target_zone)
+    explicit_target_zone = args.target_zone
+    target_region, target_zone = resolve_zone(args.target_region, explicit_target_zone)
     raw_list = runner.run_json(["compute", "instances", "list"]) or []
     instances = [normalize_instance(i) for i in raw_list]
 
     target_inst: dict[str, Any] | None = None
+    allow_unmanaged_target = getattr(args, "allow_unmanaged_target", False)
     if args.target_name:
-        for inst in instances:
-            if inst["name"] == args.target_name and inst["region"] == target_region:
-                target_inst = inst
-                break
+        matches = [
+            inst
+            for inst in instances
+            if inst["name"] == args.target_name
+            and inst["region"] == target_region
+            and (explicit_target_zone is None or inst["zone"] == target_zone)
+        ]
+        if len(matches) > 1:
+            zones = ", ".join(m["zone"] for m in matches)
+            raise GcpVpsError(
+                f"目标地区 `{target_region}` 存在多个同名实例 `{args.target_name}`（{zones}），请同时传入 `--target-zone`。"
+            )
+        if matches:
+            cand = matches[0]
+            if not cand["managed"] and not allow_unmanaged_target:
+                raise GcpVpsError(
+                    f"安全护栏已拦截：目标实例 `{cand['name']}`（{cand['zone']}）未带有托管标签 `{MANAGED_LABEL_KEY}={MANAGED_LABEL_VALUE}`。"
+                    "如确需接管该实例，请显式追加 `--allow-unmanaged-target`。"
+                )
+            target_inst = cand
     else:
-        for inst in instances:
-            if inst["region"] == target_region and inst["managed"]:
-                target_inst = inst
-                break
-        if target_inst is None:
-            for inst in instances:
-                if inst["region"] == target_region:
-                    target_inst = inst
-                    break
+        managed_in_target = [
+            inst
+            for inst in instances
+            if inst["region"] == target_region
+            and inst["managed"]
+            and (explicit_target_zone is None or inst["zone"] == target_zone)
+        ]
+        if len(managed_in_target) == 1:
+            target_inst = managed_in_target[0]
+        elif len(managed_in_target) > 1:
+            names = ", ".join(f"{i['name']}({i['zone']})" for i in managed_in_target)
+            raise GcpVpsError(
+                f"目标地区 `{target_region}` 存在多台托管实例（{names}），请显式传入 `--target-name` 或 `--target-zone` 指定唯一目标。"
+            )
 
-    to_stop = [
-        inst
-        for inst in instances
-        if inst["status"] == "RUNNING"
-        and (args.stop_all_running or inst["managed"])
-        and (target_inst is None or inst["name"] != target_inst["name"] or inst["zone"] != target_inst["zone"])
-    ]
-
-    planned_commands: list[list[str]] = []
-    for inst in to_stop:
-        planned_commands.append(
-            ["gcloud", "compute", "instances", "stop", inst["name"], f"--zone={inst['zone']}"]
-        )
-
+    # Validate target action and conflicts BEFORE touching any old VM
     target_action = "noop"
     create_gcloud_args: list[str] | None = None
     target_name = target_inst["name"] if target_inst else (
@@ -1229,17 +1724,18 @@ def cmd_switch_region(runner: GcloudRunner, args: argparse.Namespace) -> dict[st
     if target_inst is not None:
         if target_inst["status"] != "RUNNING":
             target_action = "start"
-            planned_commands.append(
-                [
-                    "gcloud",
-                    "compute",
-                    "instances",
-                    "start",
-                    target_inst["name"],
-                    f"--zone={target_inst['zone']}",
-                ]
-            )
     elif args.create_if_missing:
+        # Check same-name collision in target_zone BEFORE stopping or detaching any old VM
+        conflicting = [
+            inst for inst in instances if inst["name"] == target_name and inst["zone"] == target_zone
+        ]
+        if conflicting:
+            c0 = conflicting[0]
+            raise GcpVpsError(
+                f"切区中止（避免停掉旧机后建机冲突）：目标可用区 `{target_zone}` 已存在同名实例 `{target_name}`"
+                f"（ID={c0['id'] or '?'}，managed={c0['managed']}）。"
+                "请改用其他 `--target-name`，或在核实该实例后显式追加 `--allow-unmanaged-target`。"
+            )
         target_action = "create"
         create_gcloud_args, _, target_zone = build_create_args(
             name=target_name,
@@ -1257,49 +1753,209 @@ def cmd_switch_region(runner: GcloudRunner, args: argparse.Namespace) -> dict[st
             allow_premium=False,
             allow_non_standard_disk=False,
         )
-        planned_commands.append(["gcloud", *create_gcloud_args])
     else:
+        unmanaged_hint = [
+            f"{i['name']}({i['zone']})"
+            for i in instances
+            if i["region"] == target_region
+            and not i["managed"]
+            and (explicit_target_zone is None or i["zone"] == target_zone)
+        ]
+        extra = (
+            f"（检测到未托管实例 {', '.join(unmanaged_hint)}，默认严禁操作陌生实例）"
+            if unmanaged_hint
+            else ""
+        )
+        zone_desc = f"`{target_zone}`" if explicit_target_zone else f"`{target_region}`"
         raise GcpVpsError(
-            f"目标地区 `{target_region}` 中没有现有实例。若需自动按安全默认参数新建，请添加 `--create-if-missing`。"
+            f"目标位置 {zone_desc} 中没有已托管的 `gcp-vps-skill` 实例{extra}。"
+            "若需按安全默认参数新建，请显式添加 `--create-if-missing`。"
+        )
+
+    def _is_target(inst: dict[str, Any]) -> bool:
+        return target_inst is not None and inst["name"] == target_inst["name"] and inst["zone"] == target_inst["zone"]
+
+    to_stop = [
+        inst
+        for inst in instances
+        if inst["status"] == "RUNNING"
+        and (args.stop_all_running or inst["managed"])
+        and not _is_target(inst)
+    ]
+
+    keep_old_schedules = getattr(args, "keep_old_schedules", False)
+    # Other managed VMs (both RUNNING and already STOPPED/TERMINATED) whose Instance Schedules
+    # could wake them up the next day and cause double billing. NEVER touch unmanaged VMs' policies!
+    other_managed_with_policies = [
+        inst
+        for inst in instances
+        if inst["managed"] and not _is_target(inst) and inst.get("resource_policies")
+    ]
+    detach_plans: list[tuple[dict[str, Any], str]] = []
+    skipped_non_schedule_policies: list[str] = []
+    if not keep_old_schedules and other_managed_with_policies:
+        schedule_keys = _list_instance_schedule_keys(runner, strict=True)
+        assert schedule_keys is not None
+        for inst in other_managed_with_policies:
+            for rp in inst.get("resource_policies") or []:
+                key = (rp["region"], rp["name"])
+                if key in schedule_keys:
+                    detach_plans.append((inst, rp["name"]))
+                else:
+                    skipped_non_schedule_policies.append(f"{inst['name']}:{rp['name']}")
+
+    planned_commands: list[list[str]] = []
+    for inst, policy in detach_plans:
+        planned_commands.append(
+            _preview_cmd(
+                runner,
+                [
+                    "compute",
+                    "instances",
+                    "remove-resource-policies",
+                    inst["name"],
+                    f"--zone={inst['zone']}",
+                    f"--resource-policies={policy}",
+                ],
+            )
+        )
+    for inst in to_stop:
+        planned_commands.append(
+            _preview_cmd(
+                runner,
+                ["compute", "instances", "stop", inst["name"], f"--zone={inst['zone']}"],
+            )
+        )
+
+    if target_action == "start" and target_inst is not None:
+        planned_commands.append(
+            _preview_cmd(
+                runner,
+                [
+                    "compute",
+                    "instances",
+                    "start",
+                    target_inst["name"],
+                    f"--zone={target_inst['zone']}",
+                ],
+            )
+        )
+    elif target_action == "create" and create_gcloud_args is not None:
+        planned_commands.append(_preview_cmd(runner, create_gcloud_args))
+
+    switch_warnings = [
+        "切区只负责停旧机并启动/新建目标区实例，不会自动迁移磁盘、配置文件或机内数据。",
+    ]
+    if to_stop:
+        switch_warnings.append(
+            "旧机停机后其系统盘仍会按月收取标准磁盘费；如不再需要旧机请单独删除。"
+        )
+    unmanaged_stopped = [i for i in to_stop if not i["managed"]]
+    if unmanaged_stopped:
+        names = ", ".join(f"{i['name']}({i['zone']})" for i in unmanaged_stopped)
+        switch_warnings.append(
+            f"已按 --stop-all-running 计划停止未托管实例 {names}；安全护栏已保留其原有资源策略不做解绑。"
+        )
+    if skipped_non_schedule_policies:
+        switch_warnings.append(
+            f"已跳过非 Instance Schedule 的资源策略（未解绑）：{', '.join(skipped_non_schedule_policies)}。"
+        )
+    if keep_old_schedules and other_managed_with_policies:
+        switch_warnings.append(
+            "已指定 --keep-old-schedules：旧托管机定时策略未解绑，次日到达开机时间后可能自动启动造成双机扣费。"
         )
 
     if args.dry_run:
         return {
             "dry_run": True,
+            "project": runner.project,
             "target_region": target_region,
             "target_zone": target_inst["zone"] if target_inst else target_zone,
+            "detaching_schedules": [f"{i['name']}:{p}" for i, p in detach_plans],
             "stopping": [f"{i['name']} ({i['zone']})" for i in to_stop],
             "target_action": target_action,
             "target_name": target_name,
             "commands": planned_commands,
+            "warnings": switch_warnings,
         }
 
-    stopped: list[str] = []
+    detached_records: list[tuple[dict[str, Any], str]] = []
+    for inst, policy in detach_plans:
+        runner.run(
+            [
+                "compute",
+                "instances",
+                "remove-resource-policies",
+                inst["name"],
+                f"--zone={inst['zone']}",
+                f"--resource-policies={policy}",
+            ]
+        )
+        detached_records.append((inst, policy))
+
+    stopped_records: list[dict[str, Any]] = []
     for inst in to_stop:
         runner.run(["compute", "instances", "stop", inst["name"], f"--zone={inst['zone']}"])
-        stopped.append(f"{inst['name']} ({inst['zone']})")
+        stopped_records.append(inst)
 
     active_inst: dict[str, Any] = {}
-    if target_action == "start" and target_inst is not None:
-        runner.run(
-            ["compute", "instances", "start", target_inst["name"], f"--zone={target_inst['zone']}"]
-        )
-        described = runner.run_json(
-            ["compute", "instances", "describe", target_inst["name"], f"--zone={target_inst['zone']}"],
-            check=False,
-        )
-        active_inst = normalize_instance(described) if isinstance(described, dict) else target_inst
-    elif target_action == "create" and create_gcloud_args is not None:
-        created = runner.run_json(create_gcloud_args)
-        active_inst = normalize_instance(created[0]) if isinstance(created, list) and created else {}
-    elif target_inst is not None:
-        active_inst = target_inst
+    try:
+        if target_action == "start" and target_inst is not None:
+            runner.run(
+                ["compute", "instances", "start", target_inst["name"], f"--zone={target_inst['zone']}"]
+            )
+            described = runner.run_json(
+                ["compute", "instances", "describe", target_inst["name"], f"--zone={target_inst['zone']}"],
+                check=False,
+            )
+            active_inst = normalize_instance(described) if isinstance(described, dict) else target_inst
+        elif target_action == "create" and create_gcloud_args is not None:
+            created = runner.run_json(create_gcloud_args)
+            active_inst = normalize_instance(created[0]) if isinstance(created, list) and created else {}
+        elif target_inst is not None:
+            active_inst = target_inst
+    except GcpVpsError as exc:
+        # Best-effort rollback: restart stopped VMs and re-attach detached schedules
+        rollback_notes: list[str] = []
+        for inst in reversed(stopped_records):
+            rb = runner.run(
+                ["compute", "instances", "start", inst["name"], f"--zone={inst['zone']}"],
+                check=False,
+            )
+            if rb.returncode == 0:
+                rollback_notes.append(f"已回滚重启 {inst['name']}({inst['zone']})")
+            else:
+                rollback_notes.append(f"回滚重启失败 {inst['name']}({inst['zone']})")
+        for inst, policy in reversed(detached_records):
+            rb = runner.run(
+                [
+                    "compute",
+                    "instances",
+                    "add-resource-policies",
+                    inst["name"],
+                    f"--zone={inst['zone']}",
+                    f"--resource-policies={policy}",
+                ],
+                check=False,
+            )
+            if rb.returncode == 0:
+                rollback_notes.append(f"已回滚重绑策略 {inst['name']}:{policy}")
+            else:
+                rollback_notes.append(f"回滚重绑策略失败 {inst['name']}:{policy}")
+        rb_summary = "；".join(rollback_notes) if rollback_notes else "无需回滚旧机变更"
+        raise GcpVpsError(
+            f"切区目标执行（{target_action} `{target_name}` @ `{target_zone}`）失败：{exc}\n"
+            f"自动回滚结果：{rb_summary}"
+        ) from exc
 
     return {
         "dry_run": False,
-        "stopped": stopped,
+        "project": runner.project,
+        "detached_schedules": [f"{i['name']}:{p}" for i, p in detached_records],
+        "stopped": [f"{i['name']} ({i['zone']})" for i in stopped_records],
         "target_action": target_action,
         "active_instance": active_inst,
+        "warnings": switch_warnings,
     }
 
 
@@ -1347,19 +2003,21 @@ def cmd_schedule_create(runner: GcloudRunner, args: argparse.Namespace) -> dict[
     if args.dry_run:
         return {
             "dry_run": True,
-            "command": ["gcloud", *gcloud_args],
-            "iam_note": "请确保已运行 `schedule grant-iam` 给 Compute Engine Service Agent 授予启停权限。",
+            "project": runner.project,
+            "command": _preview_cmd(runner, gcloud_args),
+            "iam_note": "请确保 Compute Engine Service Agent 已具备 `compute.instances.start`/`stop` 权限（可先运行 `schedule grant-iam` 预览最小权限自定义角色或管理员授权命令）。",
         }
 
     runner.run(gcloud_args)
     return {
         "dry_run": False,
+        "project": runner.project,
         "created": args.name,
         "region": args.region,
         "timezone": args.timezone,
         "start_cron": args.start_cron,
         "stop_cron": args.stop_cron,
-        "iam_note": "策略已创建。若首次配置定时开关机，请运行 `schedule grant-iam` 确保 Service Agent 具备启停权限。",
+        "iam_note": "策略已创建。若首次配置定时开关机，请运行 `schedule grant-iam` 预览授权命令（推荐使用最小权限自定义角色，或由管理员确认后追加 `--apply`）并核对首次触发日志。",
     }
 
 
@@ -1367,6 +2025,13 @@ def cmd_schedule_bind(
     runner: GcloudRunner, args: argparse.Namespace, attach: bool
 ) -> dict[str, Any]:
     zone = resolve_instance_zone(runner, args.instance, args.zone)
+    _require_managed_instance(
+        runner,
+        args.instance,
+        zone,
+        allow_unmanaged=getattr(args, "allow_unmanaged", False),
+        action_label="绑定定时策略" if attach else "解绑定时策略",
+    )
     sub = "add-resource-policies" if attach else "remove-resource-policies"
     gcloud_args = [
         "compute",
@@ -1377,10 +2042,18 @@ def cmd_schedule_bind(
         f"--resource-policies={args.policy}",
     ]
     if args.dry_run:
-        return {"dry_run": True, "command": ["gcloud", *gcloud_args]}
+        return {
+            "dry_run": True,
+            "project": runner.project,
+            "instance": args.instance,
+            "zone": zone,
+            "policy": args.policy,
+            "command": _preview_cmd(runner, gcloud_args),
+        }
     runner.run(gcloud_args)
     return {
         "dry_run": False,
+        "project": runner.project,
         "action": "attach" if attach else "detach",
         "policy": args.policy,
         "instance": args.instance,
@@ -1389,6 +2062,29 @@ def cmd_schedule_bind(
 
 
 def cmd_schedule_delete(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    policy_info = runner.run_json(
+        ["compute", "resource-policies", "describe", args.name, f"--region={args.region}"],
+        check=False,
+    )
+    if not isinstance(policy_info, dict) or not policy_info.get("name"):
+        raise GcpVpsError(
+            f"未在区域 `{args.region}` 找到资源策略 `{args.name}`（或无权读取策略详情），无法删除。"
+        )
+    if not isinstance(policy_info.get("instanceSchedulePolicy"), dict):
+        raise GcpVpsError(
+            f"安全护栏已拦截：区域 `{args.region}` 的资源策略 `{args.name}` 不是 Instance Schedule"
+            "（可能是磁盘快照或放置策略），禁止通过 `schedule delete` 删除。"
+        )
+
+    raw_instances = runner.run_json(["compute", "instances", "list"], check=True) or []
+    attached_to: list[str] = []
+    for raw_i in raw_instances:
+        ni = normalize_instance(raw_i)
+        for rp in ni.get("resource_policies") or []:
+            if rp["name"] == args.name and rp["region"] == args.region:
+                attached_to.append(f"{ni['name']} ({ni['zone']})")
+                break
+
     gcloud_args = [
         "compute",
         "resource-policies",
@@ -1397,10 +2093,27 @@ def cmd_schedule_delete(runner: GcloudRunner, args: argparse.Namespace) -> dict[
         f"--region={args.region}",
         "--quiet",
     ]
+    preview_cmd = _preview_cmd(runner, gcloud_args)
     if args.dry_run:
-        return {"dry_run": True, "command": ["gcloud", *gcloud_args]}
+        return {
+            "dry_run": True,
+            "project": runner.project,
+            "policy": args.name,
+            "region": args.region,
+            "attached_instances": attached_to,
+            "command": preview_cmd,
+        }
+    if attached_to:
+        raise GcpVpsError(
+            f"策略 `{args.name}`（{args.region}）仍绑定在实例 {', '.join(attached_to)} 上，请先用 `schedule detach` 解绑后再删除。"
+        )
+    if not getattr(args, "confirm_delete", False):
+        raise GcpVpsError(
+            f"删除拦截（需二次确认）：即将删除区域 `{args.region}` 的时间表策略 `{args.name}`。"
+            "请先确认无误后显式追加 `--confirm-delete`。"
+        )
     runner.run(gcloud_args)
-    return {"dry_run": False, "deleted": args.name, "region": args.region}
+    return {"dry_run": False, "project": runner.project, "deleted": args.name, "region": args.region}
 
 
 def cmd_schedule_grant_iam(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
@@ -1426,18 +2139,47 @@ def cmd_schedule_grant_iam(runner: GcloudRunner, args: argparse.Namespace) -> di
         f"--member={member}",
         f"--role={role}",
     ]
-    if args.dry_run:
+    least_privilege_commands = [
+        [
+            "gcloud",
+            "iam",
+            "roles",
+            "create",
+            "gcpVpsScheduler",
+            f"--project={project}",
+            "--title=GCP VPS Instance Scheduler",
+            "--permissions=compute.instances.start,compute.instances.stop",
+        ],
+        [
+            "gcloud",
+            "projects",
+            "add-iam-policy-binding",
+            project,
+            f"--member={member}",
+            f"--role=projects/{project}/roles/gcpVpsScheduler",
+        ],
+    ]
+    security_note = (
+        "安全提示：默认只输出管理员授权命令，不自动改动项目 IAM。"
+        "`roles/compute.instanceAdmin.v1` 权限覆盖项目级实例/磁盘/快照管理；如追求最小权限，推荐使用上方的自定义角色命令（仅含 start/stop）。"
+        "若确认以当前管理员账号直接应用 `instanceAdmin.v1`，请显式追加 `--apply`。"
+    )
+    if args.dry_run or not getattr(args, "apply", False):
         return {
             "dry_run": True,
+            "applied": False,
             "project": project,
             "project_number": project_number,
             "member": member,
             "role": role,
             "command": ["gcloud", *gcloud_args],
+            "least_privilege_commands": least_privilege_commands,
+            "note": security_note,
         }
     runner.run(gcloud_args, include_project=False)
     return {
         "dry_run": False,
+        "applied": True,
         "project": project,
         "project_number": project_number,
         "member": member,
@@ -1485,14 +2227,16 @@ def cmd_ssh(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     if args.dry_run or not args.remote_command:
         return {
             "dry_run": True,
+            "project": runner.project,
             "instance": args.instance,
             "zone": zone,
-            "command": ["gcloud", *ssh_args],
+            "command": _preview_cmd(runner, ssh_args),
             "note": "未传入 `--command` 时默认输出可直接在终端执行的交互式 SSH 命令。",
         }
     res = runner.run(ssh_args)
     return {
         "dry_run": False,
+        "project": runner.project,
         "instance": args.instance,
         "zone": zone,
         "stdout": res.stdout,
@@ -1522,6 +2266,13 @@ def cmd_bootstrap(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, A
         raise GcpVpsError("--swap 范围必须在 0 到 8192 MB 之间（e2-micro 建议 1024 或 2048）。")
 
     zone = resolve_instance_zone(runner, args.instance, args.zone)
+    _require_managed_instance(
+        runner,
+        args.instance,
+        zone,
+        allow_unmanaged=getattr(args, "allow_unmanaged", False),
+        action_label="初始化配置（bootstrap）",
+    )
     script = vps_ops.build_bootstrap_script(
         enable_bbr=enable_bbr,
         swap_mb=swap_mb,
@@ -1543,16 +2294,18 @@ def cmd_bootstrap(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, A
     if args.dry_run:
         return {
             "dry_run": True,
+            "project": runner.project,
             "instance": args.instance,
             "zone": zone,
             "modules": modules,
             "remote_script": script,
-            "command": ["gcloud", *ssh_args],
+            "command": _preview_cmd(runner, ssh_args),
         }
 
     res = runner.run(ssh_args)
     return {
         "dry_run": False,
+        "project": runner.project,
         "instance": args.instance,
         "zone": zone,
         "modules": modules,
@@ -1563,20 +2316,30 @@ def cmd_bootstrap(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, A
 
 def cmd_maintain(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     zone = resolve_instance_zone(runner, args.instance, args.zone)
+    if args.upgrade:
+        _require_managed_instance(
+            runner,
+            args.instance,
+            zone,
+            allow_unmanaged=getattr(args, "allow_unmanaged", False),
+            action_label="系统升级（maintain --upgrade）",
+        )
     script = vps_ops.build_maintain_script(run_upgrade=args.upgrade)
     ssh_args = vps_ops.format_ssh_command(args.instance, zone, script)
     if args.dry_run:
         return {
             "dry_run": True,
+            "project": runner.project,
             "instance": args.instance,
             "zone": zone,
             "upgrade": args.upgrade,
             "remote_script": script,
-            "command": ["gcloud", *ssh_args],
+            "command": _preview_cmd(runner, ssh_args),
         }
     res = runner.run(ssh_args)
     return {
         "dry_run": False,
+        "project": runner.project,
         "instance": args.instance,
         "zone": zone,
         "upgrade": args.upgrade,
@@ -1602,9 +2365,76 @@ def cmd_firewall_list(runner: GcloudRunner, _args: argparse.Namespace) -> dict[s
     return {"firewall_rules": rules}
 
 
+def _parse_and_check_source_ranges(raw_ranges: str) -> tuple[list[str], bool]:
+    """Parse CIDR source ranges via ipaddress and detect full-internet exposure,
+    including non-canonical IPv6 (0:0:0:0:0:0:0:0/0) and split-default unions (0.0.0.0/1 + 128.0.0.0/1).
+    """
+    tokens = [r.strip() for r in (raw_ranges or "").split(",") if r.strip()]
+    if not tokens:
+        raise GcpVpsError(
+            "必须显式指定 `--source-ranges`（例如你的公网 IP `<IP>/32`，如需全网放行请显式传 `0.0.0.0/0 --allow-public`）。"
+        )
+    v4_nets: list[ipaddress.IPv4Network] = []
+    v6_nets: list[ipaddress.IPv6Network] = []
+    normalized: list[str] = []
+    for tok in tokens:
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError as exc:
+            raise GcpVpsError(f"非法 CIDR 来源网段 `{tok}`：{exc}") from exc
+        normalized.append(str(net))
+        if isinstance(net, ipaddress.IPv4Network):
+            v4_nets.append(net)
+        else:
+            v6_nets.append(net)
+
+    is_public = False
+    if v4_nets:
+        if any(n.prefixlen == 0 for n in v4_nets):
+            is_public = True
+        else:
+            collapsed_v4 = list(ipaddress.collapse_addresses(v4_nets))
+            if any(n.prefixlen == 0 for n in collapsed_v4):
+                is_public = True
+    if v6_nets:
+        if any(n.prefixlen == 0 for n in v6_nets):
+            is_public = True
+        else:
+            collapsed_v6 = list(ipaddress.collapse_addresses(v6_nets))
+            if any(n.prefixlen == 0 for n in collapsed_v6):
+                is_public = True
+    return normalized, is_public
+
+
 def cmd_firewall_open(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     rule_name = vps_ops.validate_firewall_rule_name(args.name, GcpVpsError)
     ports = vps_ops.validate_ports_spec(args.ports, GcpVpsError)
+    ranges, is_public = _parse_and_check_source_ranges(args.source_ranges)
+    if is_public and not getattr(args, "allow_public", False):
+        raise GcpVpsError(
+            "安全护栏已拦截：来源范围覆盖全网 IPv4 或 IPv6（含 0.0.0.0/0、::/0 及其等效展开或拆分并集）。"
+            "请优先限定为指定 CIDR；如确需对全网开放，请显式追加 `--allow-public`。"
+        )
+    source_ranges_str = ",".join(ranges)
+
+    target_tags = [t.strip() for t in (args.tag or "").split(",") if t.strip()]
+    if not target_tags:
+        raise GcpVpsError("`--tag` 不能为空。")
+    for tag in target_tags:
+        validate_instance_name(tag)
+    target_tags_str = ",".join(target_tags)
+    target_tag_set = set(target_tags)
+
+    # Fail closed if instances list cannot be queried so blast radius is never silently empty
+    raw_instances = runner.run_json(["compute", "instances", "list"], check=True)
+    if raw_instances is None or not isinstance(raw_instances, list):
+        raise GcpVpsError("无法读取项目实例列表以评估防火墙影响范围，已安全中止。")
+    affected_instances: list[str] = []
+    for raw_i in raw_instances:
+        ni = normalize_instance(raw_i)
+        if target_tag_set.intersection(ni["tags"]):
+            affected_instances.append(f"{ni['name']} ({ni['zone']})")
+
     create_args = [
         "compute",
         "firewall-rules",
@@ -1613,31 +2443,46 @@ def cmd_firewall_open(runner: GcloudRunner, args: argparse.Namespace) -> dict[st
         "--direction=INGRESS",
         "--action=ALLOW",
         f"--rules={ports}",
-        f"--target-tags={args.tag}",
-        f"--source-ranges={args.source_ranges}",
+        f"--target-tags={target_tags_str}",
+        f"--source-ranges={source_ranges_str}",
         "--description=Managed by gcp-vps-skill",
     ]
-    commands = [["gcloud", *create_args]]
+    commands = [_preview_cmd(runner, create_args)]
     tag_args: list[str] | None = None
     zone: str | None = None
     if args.instance:
         zone = resolve_instance_zone(runner, args.instance, args.zone)
+        _require_managed_instance(
+            runner,
+            args.instance,
+            zone,
+            allow_unmanaged=getattr(args, "allow_unmanaged", False),
+            action_label="绑定防火墙网络标签（firewall open --instance）",
+        )
+        inst_label = f"{args.instance} ({zone})"
+        if inst_label not in affected_instances:
+            affected_instances.append(inst_label)
         tag_args = [
             "compute",
             "instances",
             "add-tags",
             args.instance,
             f"--zone={zone}",
-            f"--tags={args.tag}",
+            f"--tags={target_tags_str}",
         ]
-        commands.append(["gcloud", *tag_args])
+        commands.append(_preview_cmd(runner, tag_args))
 
     if args.dry_run:
         return {
             "dry_run": True,
+            "project": runner.project,
             "rule": rule_name,
             "ports": ports,
-            "tag": args.tag,
+            "tag": target_tags_str,
+            "target_tags": target_tags,
+            "source_ranges": ranges,
+            "is_public": is_public,
+            "affected_instances": affected_instances,
             "commands": commands,
         }
 
@@ -1646,9 +2491,13 @@ def cmd_firewall_open(runner: GcloudRunner, args: argparse.Namespace) -> dict[st
         runner.run(tag_args)
     return {
         "dry_run": False,
+        "project": runner.project,
         "rule": rule_name,
         "ports": ports,
-        "tag": args.tag,
+        "tag": target_tags_str,
+        "target_tags": target_tags,
+        "source_ranges": ranges,
+        "affected_instances": affected_instances,
         "attached_instance": f"{args.instance} ({zone})" if args.instance else None,
     }
 
@@ -1656,10 +2505,21 @@ def cmd_firewall_open(runner: GcloudRunner, args: argparse.Namespace) -> dict[st
 def cmd_firewall_close(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     rule_name = vps_ops.validate_firewall_rule_name(args.name, GcpVpsError)
     del_args = ["compute", "firewall-rules", "delete", rule_name, "--quiet"]
+    preview_cmd = _preview_cmd(runner, del_args)
     if args.dry_run:
-        return {"dry_run": True, "rule": rule_name, "command": ["gcloud", *del_args]}
+        return {
+            "dry_run": True,
+            "project": runner.project,
+            "rule": rule_name,
+            "command": preview_cmd,
+        }
+    if not getattr(args, "confirm_delete", False):
+        raise GcpVpsError(
+            f"删除拦截（需二次确认）：即将删除防火墙规则 `{rule_name}`。"
+            "请确认无其他业务依赖后显式追加 `--confirm-delete`。"
+        )
     runner.run(del_args)
-    return {"dry_run": False, "deleted_rule": rule_name}
+    return {"dry_run": False, "project": runner.project, "deleted_rule": rule_name}
 
 
 def cmd_traffic(
@@ -1681,7 +2541,12 @@ def cmd_traffic(
         )
         ssh_args = vps_ops.format_ssh_command(args.instance, zone, remote_cmd)
         if args.dry_run:
-            return {"dry_run": True, "source": "ssh", "command": ["gcloud", *ssh_args]}
+            return {
+                "dry_run": True,
+                "project": runner.project,
+                "source": "ssh",
+                "command": _preview_cmd(runner, ssh_args),
+            }
         res = runner.run(ssh_args)
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
         if lines and lines[0] == "MODE=vnstat" and len(lines) >= 2:
@@ -1801,15 +2666,21 @@ def cmd_client_install(_runner: GcloudRunner, args: argparse.Namespace) -> dict[
             "note": "确认下载并安装请追加 `--yes`（去掉 `--dry-run`）。",
         }
 
-    completed = subprocess.run(
-        install_cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            install_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GcpVpsError(
+            f"安装 {spec.name} 超时（>600s），可改用官方 Releases 手动下载：{spec.github_releases}"
+        ) from exc
     if completed.returncode != 0:
         raise GcpVpsError(
             f"安装 {spec.name} 失败 (exit {completed.returncode})：{(completed.stderr or completed.stdout).strip()}\n"
@@ -1830,6 +2701,17 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
     zone: str | None = None
     live_ip: str | None = None
 
+    if server:
+        try:
+            server = client_tools.validate_server_host(server)
+        except ValueError as exc:
+            raise GcpVpsError(str(exc)) from exc
+    if bypass_ip:
+        try:
+            bypass_ip = client_tools.validate_server_host(bypass_ip)
+        except ValueError as exc:
+            raise GcpVpsError(f"`--bypass-ip` 非法：{exc}") from exc
+
     if args.instance and (not server or (not bypass_ip and server.strip().lower() in {"127.0.0.1", "localhost", "::1"})):
         zone = resolve_instance_zone(runner, args.instance, args.zone)
         described = runner.run_json(
@@ -1848,7 +2730,10 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
         bypass_ip = live_ip
 
     proxy_name = args.proxy_name or (args.instance or "gcp-vps")
-    yaml_text = client_tools.generate_clash_profile_template(
+    if any(ch in proxy_name for ch in ("\r", "\n")):
+        raise GcpVpsError("`--proxy-name` 不能包含换行符。")
+    show_secrets = getattr(args, "show_secrets", False)
+    yaml_for_file = client_tools.generate_clash_profile_template(
         proxy_name=proxy_name,
         server=server,
         port=args.port,
@@ -1865,6 +2750,23 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
         insecure=args.insecure,
         bypass_ip=bypass_ip,
     )
+    yaml_for_preview = client_tools.generate_clash_profile_template(
+        proxy_name=proxy_name,
+        server=server,
+        port=args.port,
+        proxy_type=args.type,
+        username="<REDACTED>" if (args.username and not show_secrets) else args.username,
+        password="<REDACTED>" if (args.password and not show_secrets) else args.password,
+        cipher=args.cipher,
+        uuid="<REDACTED>" if (args.uuid and not show_secrets) else args.uuid,
+        sni=args.sni,
+        flow=args.flow,
+        public_key=args.public_key,
+        short_id=args.short_id,
+        fingerprint=args.fingerprint,
+        insecure=args.insecure,
+        bypass_ip=bypass_ip,
+    )
     transition_note = (
         "当前指向本机回环隧道（适合临时验证）：从旧代理切到新配置会经历「旧代理→真实流量→VPS」瞬断，"
         "已自动保留直连防自环规则；日常长期使用推荐客户端直连 VPS 公网端口。"
@@ -1873,8 +2775,10 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
     )
     if args.output and not args.dry_run:
         out_path = pathlib.Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(yaml_text, encoding="utf-8")
+        try:
+            client_tools.write_private_text(out_path, yaml_for_file)
+        except (ValueError, OSError) as exc:
+            raise GcpVpsError(str(exc)) from exc
         return {
             "written": True,
             "output_path": str(out_path.resolve()),
@@ -1883,6 +2787,7 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
             "proxy_name": proxy_name,
             "type": args.type,
             "port": args.port,
+            "secrets_redacted_in_output": True,
             "note": transition_note,
         }
     return {
@@ -1893,8 +2798,9 @@ def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) ->
         "proxy_name": proxy_name,
         "type": args.type,
         "port": args.port,
-        "note": transition_note,
-        "yaml": yaml_text,
+        "secrets_redacted": not show_secrets,
+        "note": transition_note + "（预览默认对密码/UUID 脱敏，建议导出为空模板后在本地安全填入凭据。）",
+        "yaml": yaml_for_preview,
     }
 
 
@@ -1904,6 +2810,11 @@ def cmd_client_update_ip(runner: GcloudRunner, args: argparse.Namespace) -> dict
         raise GcpVpsError(f"配置文件不存在：{profile_path}")
 
     new_ip = args.server
+    if new_ip:
+        try:
+            new_ip = client_tools.validate_server_host(new_ip)
+        except ValueError as exc:
+            raise GcpVpsError(str(exc)) from exc
     zone: str | None = None
     if not new_ip:
         if not args.instance:
@@ -1918,9 +2829,15 @@ def cmd_client_update_ip(runner: GcloudRunner, args: argparse.Namespace) -> dict
             raise GcpVpsError(f"实例 `{args.instance}` 当前没有外部公网 IP（请先开机）。")
 
     original = profile_path.read_text(encoding="utf-8")
-    updated, count = client_tools.update_yaml_server_ip(
-        original, new_ip, proxy_name=args.proxy_name
-    )
+    try:
+        updated, count = client_tools.update_yaml_server_ip(
+            original,
+            new_ip,
+            proxy_name=args.proxy_name,
+            allow_multiple=getattr(args, "allow_multiple", False),
+        )
+    except ValueError as exc:
+        raise GcpVpsError(str(exc)) from exc
     if count == 0:
         raise GcpVpsError(
             f"未在 `{profile_path}` 中找到匹配的 `server:` 字段"
@@ -1937,8 +2854,11 @@ def cmd_client_update_ip(runner: GcloudRunner, args: argparse.Namespace) -> dict
         }
 
     backup_path = profile_path.with_suffix(profile_path.suffix + ".bak")
-    backup_path.write_text(original, encoding="utf-8")
-    profile_path.write_text(updated, encoding="utf-8")
+    try:
+        client_tools.write_private_text(backup_path, original)
+        client_tools.write_private_text(profile_path, updated)
+    except (ValueError, OSError) as exc:
+        raise GcpVpsError(str(exc)) from exc
     return {
         "dry_run": False,
         "profile": str(profile_path),
@@ -1987,10 +2907,24 @@ def print_human(command: str, data: dict[str, Any]) -> None:
         return
 
     if command == "estimate":
+        if not data.get("pricing_known", True):
+            print(
+                f"月成本估算 ({data['region']} | {data['machine_type']} | "
+                f"{data['disk_gb']}GiB {data['disk_type']} | {data['network_tier']}): [无法估价]"
+            )
+            for w in data["warnings"]:
+                print(f"  [!] {w}")
+            return
         b = data["breakdown_usd"]
-        status = "在赠金内" if data["within_credit"] else "超出赠金"
+        if data["within_credit"] is True:
+            status = "在赠金内"
+        elif data["within_credit"] is False:
+            status = "超出赠金"
+        else:
+            status = "赠金抵扣资格未知"
         print(
-            f"月成本估算 ({data['region']} | {data['machine_type']}"
+            f"月成本估算 [参考价 {data.get('pricing_as_of', PRICING_AS_OF)}] "
+            f"({data['region']} | {data['machine_type']}"
             f"{' SPOT' if data['spot'] else ''} | {data['hours_per_day']}h/天 ≈ {data['monthly_hours']}h/月 | "
             f"{data['disk_gb']}GiB {data['disk_type']} | {data['network_tier']}):"
         )
@@ -1998,9 +2932,11 @@ def print_human(command: str, data: dict[str, Any]) -> None:
             f"  算力: ${b['compute']:.2f} | 外部IPv4: ${b['external_ipv4']:.2f} | "
             f"硬盘: ${b['disk']:.2f} | 流量({data['egress_gb']}GiB): ${b['egress']:.2f}"
         )
+        rem = data.get("remaining_credit_usd")
+        rem_str = f"${rem:.2f}" if rem is not None else "N/A(通常不在赠金范围)"
         print(
             f"  合计: ${data['total_usd']:.2f}/月 | 赠金: ${data['credit_usd']:.2f} | "
-            f"结余: ${data['remaining_credit_usd']:.2f} [{status}]"
+            f"结余: {rem_str} [{status}]"
         )
         for w in data["warnings"]:
             print(f"  [!] {w}")
@@ -2068,7 +3004,7 @@ def print_human(command: str, data: dict[str, Any]) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument(
         "--project",
         default=argparse.SUPPRESS,
@@ -2084,6 +3020,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gcpvps.py",
         description="Google Cloud Compute Engine personal VPS manager with cost-safe guardrails.",
+        allow_abbrev=False,
     )
     parser.add_argument("--project", default=None, help="Override active gcloud project ID")
     parser.add_argument("--json", action="store_true", default=False, help="Output structured JSON")
@@ -2093,22 +3030,30 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "doctor",
         parents=[common],
+        allow_abbrev=False,
         help="Check network, gcloud CLI, login, project, billing, and Compute API",
     )
     p_pre = subparsers.add_parser(
         "preflight",
         parents=[common],
+        allow_abbrev=False,
         help="Full pre-flight eligibility check (network, billing, regional quota, schedule IAM, local client)",
     )
     p_pre.add_argument("--region", help="Also verify CPUS & IN_USE_ADDRESSES quota in this target region")
     p_pre.add_argument(
         "--for-schedule",
         action="store_true",
-        help="Require Compute Engine Service Agent IAM binding (fail if missing)",
+        help="Require Compute Engine Service Agent IAM binding (fail if missing or unknown)",
+    )
+    p_pre.add_argument(
+        "--skip-client-detect",
+        action="store_true",
+        help="Skip scanning local processes/registry for proxy clients",
     )
     p_proj = subparsers.add_parser(
         "projects",
         parents=[common],
+        allow_abbrev=False,
         help="List GCP projects for the active account (optionally with billing status)",
     )
     p_proj.add_argument(
@@ -2119,6 +3064,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setp = subparsers.add_parser(
         "set-project",
         parents=[common],
+        allow_abbrev=False,
         help="Set the default active gcloud project",
     )
     p_setp.add_argument("project_id", help="Target GCP project ID")
@@ -2127,6 +3073,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_en = subparsers.add_parser(
         "enable-api",
         parents=[common],
+        allow_abbrev=False,
         help="Enable Compute Engine API (compute.googleapis.com) on the active project",
     )
     p_en.add_argument("--dry-run", action="store_true")
@@ -2134,19 +3081,21 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "presets",
         parents=[common],
+        allow_abbrev=False,
         help="List recommended GCP regions and credit tiers",
     )
 
     p_est = subparsers.add_parser(
         "estimate",
         parents=[common],
+        allow_abbrev=False,
         help="Estimate monthly VPS spend against credit tier",
     )
     p_est.add_argument("--region", default="asia-east1")
-    p_est.add_argument("--machine-type", default="e2-micro", choices=["e2-micro", "e2-small"])
+    p_est.add_argument("--machine-type", default="e2-micro")
     p_est.add_argument("--hours-per-day", type=float, default=16.0)
     p_est.add_argument("--disk-gb", type=int, default=10)
-    p_est.add_argument("--disk-type", default="pd-standard", choices=list(DISK_RATES_USD_PER_GIB_MONTH))
+    p_est.add_argument("--disk-type", default="pd-standard")
     p_est.add_argument("--spot", action="store_true")
     p_est.add_argument("--network-tier", default="STANDARD", choices=["STANDARD", "PREMIUM"])
     p_est.add_argument("--egress-gb", type=float, default=50.0)
@@ -2156,6 +3105,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create = subparsers.add_parser(
         "create",
         parents=[common],
+        allow_abbrev=False,
         help="Create a cost-safe Compute Engine VM",
     )
     p_create.add_argument("--name", required=True, help="VM instance name (RFC1035 lowercase)")
@@ -2176,27 +3126,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Override safety lock for non-pd-standard boot disk",
     )
+    p_create.add_argument(
+        "--attach-default-sa",
+        action="store_true",
+        help="Attach default Compute Engine service account (disabled by default for least privilege)",
+    )
     p_create.add_argument("--dry-run", action="store_true", help="Preview gcloud command without executing")
 
-    p_list = subparsers.add_parser("list", parents=[common], help="List Compute Engine instances")
+    p_list = subparsers.add_parser("list", parents=[common], allow_abbrev=False, help="List Compute Engine instances")
     p_list.add_argument("--managed-only", action="store_true", help="Show only gcp-vps-skill managed VMs")
 
     for act in ("start", "stop", "delete"):
-        p_act = subparsers.add_parser(act, parents=[common], help=f"{act.capitalize()} a VM instance")
+        p_act = subparsers.add_parser(act, parents=[common], allow_abbrev=False, help=f"{act.capitalize()} a VM instance")
         p_act.add_argument("instance", help="VM instance name")
         p_act.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
+        p_act.add_argument(
+            "--allow-unmanaged",
+            action="store_true",
+            help=f"Allow {act} on a VM without managed-by=gcp-vps-skill label",
+        )
+        if act == "delete":
+            p_act.add_argument("--confirm-delete", action="store_true", help="Required confirmation to delete VM")
+            p_act.add_argument("--keep-boot-disk", action="store_true", help="Keep boot disk after deleting VM (extra data disks may still auto-delete)")
+            p_act.add_argument("--keep-all-disks", action="store_true", help="Keep ALL attached boot and data disks after deleting VM")
         p_act.add_argument("--dry-run", action="store_true")
 
     p_sw = subparsers.add_parser(
         "switch-region",
         parents=[common],
+        allow_abbrev=False,
         help="Stop other running managed VMs and start (or create) one in target region",
     )
     p_sw.add_argument("--target-region", required=True)
     p_sw.add_argument("--target-zone")
     p_sw.add_argument("--target-name")
     p_sw.add_argument("--create-if-missing", action="store_true")
-    p_sw.add_argument("--stop-all-running", action="store_true", help="Also stop unmanaged running VMs")
+    p_sw.add_argument("--stop-all-running", action="store_true", help="Also stop unmanaged running VMs (never detaches unmanaged policies)")
+    p_sw.add_argument("--allow-unmanaged-target", action="store_true", help="Allow targeting an unmanaged VM by --target-name")
+    p_sw.add_argument("--keep-old-schedules", action="store_true", help="Do not detach schedules from other managed VMs")
     p_sw.add_argument("--machine-type", default="e2-micro")
     p_sw.add_argument("--disk-gb", type=int, default=10)
     p_sw.add_argument("--image-family", default="debian-12")
@@ -2208,15 +3175,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched = subparsers.add_parser(
         "schedule",
         parents=[common],
+        allow_abbrev=False,
         help="Manage native Compute Engine Instance Schedules",
     )
     sched_sub = p_sched.add_subparsers(dest="schedule_action", required=True)
 
-    sched_sub.add_parser("list", parents=[common], help="List Instance Schedule resource policies")
+    sched_sub.add_parser("list", parents=[common], allow_abbrev=False, help="List Instance Schedule resource policies")
 
     p_sc = sched_sub.add_parser(
         "create",
         parents=[common],
+        allow_abbrev=False,
         help="Create a regional Instance Schedule policy",
     )
     p_sc.add_argument("--name", required=True)
@@ -2231,38 +3200,46 @@ def build_parser() -> argparse.ArgumentParser:
         p_sb = sched_sub.add_parser(
             bind_act,
             parents=[common],
+            allow_abbrev=False,
             help=f"{bind_act.capitalize()} schedule to a VM",
         )
         p_sb.add_argument("--policy", required=True)
         p_sb.add_argument("--instance", required=True)
         p_sb.add_argument("--zone")
+        p_sb.add_argument("--allow-unmanaged", action="store_true", help="Allow modifying schedule on an unmanaged VM")
         p_sb.add_argument("--dry-run", action="store_true")
 
     p_sd = sched_sub.add_parser(
         "delete",
         parents=[common],
+        allow_abbrev=False,
         help="Delete a regional Instance Schedule policy",
     )
     p_sd.add_argument("--name", required=True)
     p_sd.add_argument("--region", required=True)
+    p_sd.add_argument("--confirm-delete", action="store_true", help="Required confirmation to delete schedule")
     p_sd.add_argument("--dry-run", action="store_true")
 
     p_sg = sched_sub.add_parser(
         "grant-iam",
         parents=[common],
-        help="Grant required instanceAdmin.v1 role to the Compute Engine Service Agent",
+        allow_abbrev=False,
+        help="Preview (or with --apply, grant) required start/stop IAM role to Compute Engine Service Agent",
     )
+    p_sg.add_argument("--apply", action="store_true", help="Actually execute project IAM binding (default is preview only)")
     p_sg.add_argument("--dry-run", action="store_true")
 
     subparsers.add_parser(
         "audit",
         parents=[common],
+        allow_abbrev=False,
         help="Audit GCP project for cost leaks and billing traps",
     )
 
     p_ssh = subparsers.add_parser(
         "ssh",
         parents=[common],
+        allow_abbrev=False,
         help="Run a remote command over gcloud SSH or print interactive SSH command",
     )
     p_ssh.add_argument("instance", help="VM instance name")
@@ -2277,10 +3254,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot = subparsers.add_parser(
         "bootstrap",
         parents=[common],
+        allow_abbrev=False,
         help="Post-provisioning modular VM setup (BBR, Swap, vnstat, security hardening)",
     )
     p_boot.add_argument("instance", help="VM instance name")
     p_boot.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
+    p_boot.add_argument("--allow-unmanaged", action="store_true", help="Allow bootstrapping an unmanaged VM")
     p_boot.add_argument(
         "--preset",
         choices=["basic"],
@@ -2297,35 +3276,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_maint = subparsers.add_parser(
         "maintain",
         parents=[common],
+        allow_abbrev=False,
         help="Inspect remote VM health, memory/swap, disk, BBR, traffic, and optional apt upgrade",
     )
     p_maint.add_argument("instance", help="VM instance name")
     p_maint.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
     p_maint.add_argument("--upgrade", action="store_true", help="Also run apt-get upgrade & autoremove")
+    p_maint.add_argument("--allow-unmanaged", action="store_true", help="Allow running --upgrade on an unmanaged VM")
     p_maint.add_argument("--dry-run", action="store_true")
 
     p_fw = subparsers.add_parser(
         "firewall",
         parents=[common],
+        allow_abbrev=False,
         help="Manage tag-scoped VPC firewall rules",
     )
     fw_sub = p_fw.add_subparsers(dest="firewall_action", required=True)
-    fw_sub.add_parser("list", parents=[common], help="List VPC firewall rules")
-    p_fwo = fw_sub.add_parser("open", parents=[common], help="Open specific ports for a network tag")
+    fw_sub.add_parser("list", parents=[common], allow_abbrev=False, help="List VPC firewall rules")
+    p_fwo = fw_sub.add_parser("open", parents=[common], allow_abbrev=False, help="Open specific ports for a network tag")
     p_fwo.add_argument("--name", required=True, help="Firewall rule name")
     p_fwo.add_argument("--ports", required=True, help="Port spec, e.g. tcp:443 or tcp:443,udp:443")
-    p_fwo.add_argument("--tag", required=True, help="Target network tag")
-    p_fwo.add_argument("--source-ranges", default="0.0.0.0/0")
+    p_fwo.add_argument("--tag", required=True, help="Target network tag (or comma-separated tags)")
+    p_fwo.add_argument("--source-ranges", required=True, help="Allowed CIDR list (e.g. 203.0.113.5/32, or 0.0.0.0/0 with --allow-public)")
+    p_fwo.add_argument("--allow-public", action="store_true", help="Explicit confirmation required for full-internet IPv4/IPv6 ranges")
     p_fwo.add_argument("--instance", help="Optionally attach --tag to this VM instance")
     p_fwo.add_argument("--zone", help="VM zone when --instance is provided")
+    p_fwo.add_argument("--allow-unmanaged", action="store_true", help="Allow attaching --tag to an unmanaged VM")
     p_fwo.add_argument("--dry-run", action="store_true")
-    p_fwc = fw_sub.add_parser("close", parents=[common], help="Delete a VPC firewall rule")
+    p_fwc = fw_sub.add_parser("close", parents=[common], allow_abbrev=False, help="Delete a VPC firewall rule")
     p_fwc.add_argument("--name", required=True, help="Firewall rule name")
+    p_fwc.add_argument("--confirm-delete", action="store_true", help="Required confirmation to delete firewall rule")
     p_fwc.add_argument("--dry-run", action="store_true")
 
     p_tr = subparsers.add_parser(
         "traffic",
         parents=[common],
+        allow_abbrev=False,
         help="Check monthly/recent VM egress traffic against the 200 GiB Standard Tier free quota",
     )
     p_tr.add_argument("--instance", help="Filter by VM instance name (required for --via-ssh)")
@@ -2337,14 +3323,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cli = subparsers.add_parser(
         "client",
         parents=[common],
+        allow_abbrev=False,
         help="Detect local open-source clients (Clash Verge Rev etc.), guide install, and sync ephemeral IP",
     )
     cli_sub = p_cli.add_subparsers(dest="client_action", required=True)
-    cli_sub.add_parser("detect", parents=[common], help="Scan local machine for existing proxy clients")
+    cli_sub.add_parser("detect", parents=[common], allow_abbrev=False, help="Scan local machine for existing proxy clients")
 
     p_ci = cli_sub.add_parser(
         "install",
         parents=[common],
+        allow_abbrev=False,
         help="Guide or install an open-source client (checks existing clients first)",
     )
     p_ci.add_argument("--client", default="clash-verge-rev", choices=list(client_tools.CLIENT_MAP))
@@ -2355,6 +3343,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce = cli_sub.add_parser(
         "export-profile",
         parents=[common],
+        allow_abbrev=False,
         help="Generate a standalone Clash Verge / Mihomo YAML profile template for your VPS",
     )
     p_ce.add_argument("--instance", help="VM name to auto-fetch current external IP")
@@ -2377,19 +3366,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--bypass-ip",
         help="Add top `IP-CIDR,<ip>/32,DIRECT,no-resolve` rule (auto-resolved when --server 127.0.0.1 + --instance)",
     )
-    p_ce.add_argument("--output", help="Write YAML template to this file path")
+    p_ce.add_argument("--output", help="Write YAML template to this file path (owner-only permissions)")
+    p_ce.add_argument("--show-secrets", action="store_true", help="Include raw password/UUID in dry-run preview (redacted by default)")
     p_ce.add_argument("--dry-run", action="store_true")
 
     p_cu = cli_sub.add_parser(
         "update-ip",
         parents=[common],
+        allow_abbrev=False,
         help="Sync a VM's latest ephemeral external IP into a local Clash/Mihomo YAML profile (creates .bak)",
     )
     p_cu.add_argument("--profile", required=True, help="Path to local YAML profile file")
     p_cu.add_argument("--instance", help="VM instance name to read live external IP")
     p_cu.add_argument("--zone", help="VM zone")
     p_cu.add_argument("--server", help="Manual new IP/host override")
-    p_cu.add_argument("--proxy-name", help="Only update the node matching this proxy name")
+    p_cu.add_argument("--proxy-name", help="Only update the node matching this proxy name (required for multi-node YAML)")
+    p_cu.add_argument("--allow-multiple", action="store_true", help="Allow updating multiple server entries when --proxy-name is omitted")
     p_cu.add_argument("--dry-run", action="store_true")
 
     return parser
@@ -2484,6 +3476,8 @@ def main(argv: Sequence[str] | None = None, runner: GcloudRunner | None = None) 
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print_human(args.command, result)
+    if args.command in {"doctor", "preflight"} and result.get("ok") is False:
+        return 1
     return 0
 
 

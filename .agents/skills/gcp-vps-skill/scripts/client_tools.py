@@ -16,6 +16,7 @@ import platform
 import re
 import shutil
 import subprocess
+import urllib.parse
 from typing import Any
 
 
@@ -238,12 +239,175 @@ def _expand_windows_path(pattern: str) -> pathlib.Path:
     return pathlib.Path(expanded)
 
 
+def redact_proxy_url(raw: str) -> str:
+    """Strip any embedded username/password from a proxy URL before display or logging."""
+    text = raw.strip()
+    if not text:
+        return ""
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        if host:
+            scheme = f"{parsed.scheme}://" if "://" in text else ""
+            return f"{scheme}{host}{port}"
+    except ValueError:
+        pass
+    if "@" in text:
+        return text.rsplit("@", 1)[-1]
+    return "<redacted-proxy>"
+
+
+_URL_CRED_RE = re.compile(
+    r"((?:https?|socks5h?|socks4a?|ftp)://)([^\s/@'\"]+):([^\s/@'\"]*)@",
+    re.IGNORECASE,
+)
+_BARE_USERPASS_RE = re.compile(
+    r"(?<=[\s=,'\"])([A-Za-z0-9._%+-]+):([^\s/@'\"`]{2,})@([A-Za-z0-9.\[\]-]+(?::\d+)?)"
+)
+_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s'\"]+", re.IGNORECASE)
+_OAUTH_TOKEN_RE = re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}\b")
+_SECRET_FLAG_RE = re.compile(r"(--(?:password|uuid|token|secret)=)([^\s]+)", re.IGNORECASE)
+
+
+def sanitize_text(text: str) -> str:
+    """Redact embedded URL credentials, bearer/OAuth tokens, and secret CLI flags from text."""
+    if not text:
+        return text
+    cleaned = _URL_CRED_RE.sub(r"\1<REDACTED>@", text)
+    cleaned = _BARE_USERPASS_RE.sub(r"<REDACTED>@\3", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1<REDACTED>", cleaned)
+    cleaned = _OAUTH_TOKEN_RE.sub("<REDACTED_TOKEN>", cleaned)
+    cleaned = _SECRET_FLAG_RE.sub(r"\1<REDACTED>", cleaned)
+    return cleaned
+
+
+def validate_server_host(server: str) -> str:
+    """Validate that a proxy server value is a plain IP/hostname (never a URL with credentials or multiline)."""
+    val = server.strip()
+    if not val:
+        raise ValueError("`--server` 不能为空。")
+    if any(ch in val for ch in ("\r", "\n", "\t", " ")) or "://" in val or "@" in val:
+        raise ValueError(
+            "`--server` 仅接受纯 IP 或域名（严禁传入含协议头、空白字符或内嵌凭据的 URL）。"
+        )
+    return val
+
+
+_WINDOWS_USER_SID_CACHE: str | None = None
+
+
+def _get_windows_user_sid() -> str | None:
+    global _WINDOWS_USER_SID_CACHE
+    if _WINDOWS_USER_SID_CACHE is not None:
+        return _WINDOWS_USER_SID_CACHE or None
+    try:
+        completed = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        if completed.returncode == 0:
+            # Output format: "DOMAIN\User","S-1-5-21-..."
+            parts = [p.strip().strip('"') for p in completed.stdout.strip().split(",")]
+            if len(parts) >= 2 and parts[-1].startswith("S-1-"):
+                _WINDOWS_USER_SID_CACHE = parts[-1]
+                return _WINDOWS_USER_SID_CACHE
+    except Exception:
+        pass
+    _WINDOWS_USER_SID_CACHE = ""
+    return None
+
+
+def _restrict_windows_acl(path: pathlib.Path) -> None:
+    """Restrict a Windows file's ACL to the current user (and SYSTEM) with inheritance removed."""
+    sid = _get_windows_user_sid()
+    if sid:
+        principal = f"*{sid}:F"
+    else:
+        user = os.environ.get("USERNAME", "")
+        domain = os.environ.get("USERDOMAIN", "")
+        if not user:
+            raise OSError("无法识别当前 Windows 用户以设置文件专属权限。")
+        principal = f"{domain}\\{user}:F" if domain else f"{user}:F"
+    completed = subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", principal],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise OSError(
+            f"设置 Windows 专属文件权限失败 (icacls exit {completed.returncode}): "
+            f"{sanitize_text((completed.stderr or completed.stdout).strip())}"
+        )
+
+
+def write_private_text(path: pathlib.Path, content: str) -> None:
+    """Atomically write a text file with owner-only permissions (POSIX 0600, Windows ACL).
+    Refuses symlink targets and avoids truncating an existing file before permissions are applied.
+    """
+    if path.is_symlink():
+        raise ValueError(f"安全护栏已拦截：拒绝向符号链接路径写入敏感配置（{path}）。")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    import secrets as _secrets
+
+    tmp_name = f".{path.name}.{os.getpid()}.{_secrets.token_hex(6)}.tmp"
+    tmp_path = path.parent / tmp_name
+    try:
+        if os.name != "nt":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(tmp_path), flags, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+            os.chmod(path, 0o600)
+        else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            fd = os.open(str(tmp_path), flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            _restrict_windows_acl(tmp_path)
+            os.replace(tmp_path, path)
+            _restrict_windows_acl(path)
+    except Exception:
+        try:
+            if tmp_path.exists() or tmp_path.is_symlink():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _detect_active_local_proxy() -> str | None:
-    """Read-only check for an active loopback proxy (Windows Internet Settings or env vars)."""
+    """Read-only check for an active loopback proxy (Windows Internet Settings or env vars).
+    Always redacts any embedded credentials.
+    """
     for env_key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         val = os.environ.get(env_key, "").strip()
         if val and ("127.0.0.1" in val or "localhost" in val):
-            return val
+            return redact_proxy_url(val)
 
     if platform.system().lower() == "windows":
         try:
@@ -258,7 +422,7 @@ def _detect_active_local_proxy() -> str | None:
                     server, _ = winreg.QueryValueEx(key, "ProxyServer")
                     server_str = str(server).strip()
                     if server_str and ("127.0.0.1" in server_str or "localhost" in server_str):
-                        return server_str
+                        return redact_proxy_url(server_str)
         except Exception:
             pass
     return None
@@ -508,21 +672,31 @@ def generate_clash_profile_template(
     return "\n".join(lines)
 
 
+def _is_loopback_host(val: str) -> bool:
+    cleaned = val.strip().strip("\"'").lower()
+    return cleaned in {"127.0.0.1", "localhost", "::1"}
+
+
 def update_yaml_server_ip(
     yaml_text: str,
     new_ip: str,
     *,
     proxy_name: str | None = None,
+    allow_multiple: bool = False,
 ) -> tuple[str, int]:
     """Update `server: <old>` inside a Clash/Mihomo YAML profile, plus any marked
     `# gcp-vps-bypass-ip` DIRECT CIDR rule for local tunnel profiles.
 
-    If `proxy_name` is specified, only updates the `server:` belonging to that proxy entry
-    (non-loopback) and any `# gcp-vps-bypass-ip` rule.
+    Safety rules:
+    - Validates `new_ip` is a clean host/IP without credentials or whitespace.
+    - Handles quoted loopback addresses (e.g. `"127.0.0.1"`, `'localhost'`).
+    - When `proxy_name` is specified: if NO proxy entry matches `proxy_name`, returns `(yaml_text, 0)`
+      without mutating `# gcp-vps-bypass-ip` rules.
+    - When `proxy_name` is omitted: if the file contains more than 1 proxy entry (including mixed
+      loopback + normal nodes), raises ValueError unless `allow_multiple=True`.
     """
+    validate_server_host(new_ip)
     lines = yaml_text.splitlines(keepends=True)
-    updated_count = 0
-    in_target_proxy = proxy_name is None
 
     name_re = re.compile(r'^\s*-\s*name\s*:\s*["\']?([^"\'\r\n#]+?)["\']?\s*(?:#.*)?$')
     server_re = re.compile(r'^(\s*server\s*:\s*)([^\s#\r\n]+)(.*)$')
@@ -531,33 +705,103 @@ def update_yaml_server_ip(
     )
     top_section_re = re.compile(r'^[a-zA-Z0-9_-]+\s*:')
 
-    out_lines: list[str] = []
-    for line in lines:
+    # Pass 1: inspect structure before mutating anything
+    in_proxies_section = False
+    has_proxies_header = False
+    current_proxy_name: str | None = None
+    proxy_entries: list[dict[str, Any]] = []
+    anonymous_server_lines: list[tuple[int, bool]] = []
+    bypass_lines: list[int] = []
+
+    for idx, line in enumerate(lines):
         stripped = line.strip()
-        m_bypass = bypass_re.match(line)
-        if m_bypass:
+        if bypass_re.match(line):
+            bypass_lines.append(idx)
+            continue
+
+        if top_section_re.match(line):
+            if stripped.startswith("proxies:"):
+                in_proxies_section = True
+                has_proxies_header = True
+                current_proxy_name = None
+            else:
+                in_proxies_section = False
+                current_proxy_name = None
+            continue
+
+        if in_proxies_section or not has_proxies_header:
+            m_name = name_re.match(line)
+            if m_name:
+                current_proxy_name = m_name.group(1).strip()
+                proxy_entries.append(
+                    {
+                        "name": current_proxy_name,
+                        "server_lines": [],
+                    }
+                )
+                continue
+            m_srv = server_re.match(line)
+            if m_srv:
+                is_lb = _is_loopback_host(m_srv.group(2))
+                if proxy_entries and current_proxy_name is not None:
+                    proxy_entries[-1]["server_lines"].append((idx, is_lb))
+                else:
+                    anonymous_server_lines.append((idx, is_lb))
+
+    target_server_lines: set[int] = set()
+    update_bypass = False
+
+    if proxy_name is not None:
+        matched_entries = [e for e in proxy_entries if e["name"] == proxy_name]
+        if not matched_entries:
+            # Do NOT mutate global bypass rules when requested proxy_name does not exist
+            return yaml_text, 0
+        for entry in matched_entries:
+            for line_idx, is_lb in entry["server_lines"]:
+                if not is_lb:
+                    target_server_lines.add(line_idx)
+        # Update bypass rule only when matched proxy exists (and either uses loopback or is the sole entry)
+        has_matched_loopback = any(
+            is_lb for entry in matched_entries for _, is_lb in entry["server_lines"]
+        )
+        if bypass_lines and (has_matched_loopback or len(proxy_entries) == 1):
+            update_bypass = True
+    else:
+        total_nodes = len(proxy_entries) + len(anonymous_server_lines)
+        if not allow_multiple and total_nodes > 1:
+            raise ValueError(
+                f"配置文件包含 {total_nodes} 个代理节点（含回环/普通节点混合场景）；"
+                "为防止误改其他节点，请显式传入 `--proxy-name <节点名>`。"
+            )
+        for entry in proxy_entries:
+            for line_idx, is_lb in entry["server_lines"]:
+                if not is_lb:
+                    target_server_lines.add(line_idx)
+        for line_idx, is_lb in anonymous_server_lines:
+            if not is_lb:
+                target_server_lines.add(line_idx)
+        if bypass_lines:
+            update_bypass = True
+
+    updated_count = 0
+    out_lines: list[str] = []
+    for idx, line in enumerate(lines):
+        if update_bypass and idx in bypass_lines:
+            m_bypass = bypass_re.match(line)
+            assert m_bypass is not None
             ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
             suffix = m_bypass.group(3).rstrip("\r\n")
             out_lines.append(f"{m_bypass.group(1)}{new_ip}{suffix}{ending}")
             updated_count += 1
             continue
-
-        if proxy_name is not None:
-            m_name = name_re.match(line)
-            if m_name:
-                in_target_proxy = m_name.group(1).strip() == proxy_name
-            elif top_section_re.match(line) and not stripped.startswith("proxies:"):
-                in_target_proxy = False
-
-        if in_target_proxy:
+        if idx in target_server_lines:
             m_srv = server_re.match(line)
-            if m_srv and m_srv.group(2).strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
-                ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-                suffix = m_srv.group(3).rstrip("\r\n")
-                out_lines.append(f"{m_srv.group(1)}{new_ip}{suffix}{ending}")
-                updated_count += 1
-                continue
-
+            assert m_srv is not None
+            ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            suffix = m_srv.group(3).rstrip("\r\n")
+            out_lines.append(f"{m_srv.group(1)}{new_ip}{suffix}{ending}")
+            updated_count += 1
+            continue
         out_lines.append(line)
 
     return "".join(out_lines), updated_count

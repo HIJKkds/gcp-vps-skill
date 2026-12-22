@@ -57,7 +57,7 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
 
 ### 3.3 导入方式建议与“临时 IP + 定时开关机”同步
 - **优先导出完整 `.yaml` 文件走本地文件导入**：实测部分客户端（如 Nodex / Clash Verge Rev）直接粘贴单行 `vless://`、`hysteria2://` 分享链接时，偶尔会因为扩展查询参数解析失败而导入报错；通过 `client export-profile --output <file.yaml>` 生成标准 Mihomo YAML 后走**文件导入**最稳定。
-- 因为保留静态外部 IPv4 关机闲置会收 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**（或配合免费 DDNS + 开机自动上报 IP）。每天开机后 IP 变化时，只需：
+- 因为保留静态外部 IPv4 只要仍绑定在已关机实例上仍按 `0.005 USD/小时` 计费，一旦解绑或删机后闲置（`RESERVED`）更会涨到 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**（或配合免费 DDNS + 开机自动上报 IP）。每天开机后 IP 变化时，只需：
 1. 首次生成独立 Clash/Mihomo YAML 模板（不改动系统全局代理，不覆盖用户现有配置）：
    ```bash
    python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client export-profile \

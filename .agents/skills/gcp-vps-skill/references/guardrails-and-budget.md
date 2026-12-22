@@ -9,28 +9,24 @@
    - 10 GiB 足够运行 Debian 12 / Ubuntu Minimal。不要额外开启自动快照策略，快照同样按容量收费。
 3. **只用临时外部 IP（Ephemeral IPv4）**
    - 关机后临时 IP 自动释放，不再收取 `0.005 USD/小时`；开机时重新分配新 IP。
-   - 闲置的保留静态 IP 会收 `0.01 USD/小时`（约 `7.30 USD/月`），运行 `gcpvps.py audit` 可一键查出并清理。
+   - 保留静态 IP 即使挂在已关机的 VM 上也会继续按 `0.005 USD/小时` 计费；一旦解绑或删机后未释放（`RESERVED` 闲置态）更会涨到 `0.01 USD/小时`（约 `7.30 USD/月`）。运行 `gcpvps.py audit` 可一键巡检识别闲置静态 IP 并提示处理（只读报告，不会自动删除资源）。
 
 ## 2. 原生定时开关机（Instance Schedules）的常见隐形坑
 
-Google Cloud 支持直接把 CRON 启停策略挂在 VM 上（即使本地电脑和 Agent 都关着也会按时启停），但有一个极易踩坑的前提：
+Google Cloud 支持直接把 CRON 启停策略挂在 VM 上（即使本地电脑和 Agent 都关着也会按时启停，注意实际触发可能比计划晚最多 15 分钟），但有一个极易踩坑的前提：
 
 - Instance Schedule 并非以你的个人账号执行，而是由项目内的 **Compute Engine Service Agent** 执行：
   ```text
   service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com
   ```
-- 如果未给该 Service Agent 授予 `compute.instances.start` 和 `compute.instances.stop` 权限（包含在 `roles/compute.instanceAdmin.v1` 中），**策略可以正常挂载成功，但到点时不会真正开关机**。
-- 使用 `gcpvps.py schedule grant-iam` 可自动查询当前项目的 `PROJECT_NUMBER` 并补齐该绑定：
-  ```bash
-  gcloud projects add-iam-policy-binding <PROJECT_ID> \
-    --member="serviceAccount:service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com" \
-    --role="roles/compute.instanceAdmin.v1"
-  ```
-- 注意：Instance Schedule 的 `--region` 必须与 VM 所在区域一致；此外一个区域下创建好策略后，可复用到同区域内的多台实例。
+- 如果未给该 Service Agent 授予 `compute.instances.start` 和 `compute.instances.stop` 权限，**策略可以正常挂载成功，但到点时不会真正开关机**。
+- `gcpvps.py schedule grant-iam` **默认只输出管理员授权命令预览（含最小权限自定义角色方案）**，不会静默修改项目 IAM；日常 Agent 不应常驻项目 IAM 写权限。如需由管理员确认后直接应用 `roles/compute.instanceAdmin.v1`，需显式追加 `--apply`。
+- 首次配好后，次日请在 Google Cloud 审计日志中核对一次真实开关机记录。
+- 注意：Instance Schedule 的 `--region` 必须与 VM 所在区域一致；切区停用旧机时，`switch-region` 会默认先解绑旧机上的时间表（保留策略本身），避免次日旧机被自动唤醒造成双开。
 
 ## 3. 预算告警与硬封顶（重要边界）
 
-- **核心事实**：Google Cloud 结算控制台里的 **Budgets & alerts（预算与提醒）默认只发邮件或推送 Pub/Sub，绝对不会自动停机或断网**。
+- **核心事实**：Google Cloud 结算控制台里的 **Budgets & alerts（预算与提醒）默认只发邮件或推送 Pub/Sub，绝对不会自动停机或断网**；即使配置支出上限（Spend caps）也不会暂停已有计算与存储资源的持续开销，且预算通知本身存在延迟，无法承诺绝对零超支。
 - 推荐基础设置：
   1. 打开 Google Cloud Console → `Billing（结算）` → `Budgets & alerts（预算与提醒）`。
   2. 新建预算，金额设为你当月可接受上限（例如 AI Pro 用户设为 `10 USD`），勾选按赠金扣减前/后的实际需求配置阈值提醒（如 `50%`、`80%`、`95%`）。

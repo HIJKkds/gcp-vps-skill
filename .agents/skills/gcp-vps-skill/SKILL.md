@@ -15,19 +15,19 @@ Before executing any step that may stall, fail, or incur charges, **verify eligi
 1. **Google One Credit & Billing Eligibility**: Before provisioning, confirm with the user that they have claimed their Google One AI Pro ($10/mo) or AI Ultra ($40/$100/mo) developer credits on the **same Google account** and linked them to a GCP project (`projects --with-billing`). If `billingEnabled` is `false`, STOP and direct the user to the Billing console link rather than running `enable-api` or `create`.
 2. **Network & `gcloud` CLI Eligibility**: Run `preflight --region <target>` (or `doctor`) first. It checks Google API reachability (`oauth2.googleapis.com:443`) within 4s so the user isn't left hanging without a proxy/VPN. If `gcloud` is missing and the user asks to install it via `winget`, warn upfront that Windows will show a UAC prompt and installation takes ~3–6 minutes.
 3. **Compute Engine API & Regional Quota Eligibility**: `preflight --region <target>` verifies both `compute.googleapis.com` and remaining regional `CPUS` / `IN_USE_ADDRESSES` quotas. If a new account has `0` regional IPv4 or CPU quota, report it upfront and suggest another region or checking Billing verification instead of hitting `QUOTA_EXCEEDED`.
-4. **Instance Schedule IAM Eligibility**: Before attaching any Instance Schedule, run `preflight --for-schedule` (or check `schedule grant-iam --dry-run`). Without `roles/compute.instanceAdmin.v1` on `service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com`, schedules attach cleanly but silently fail to power VMs on/off.
+4. **Instance Schedule IAM Eligibility**: Before attaching any Instance Schedule, run `preflight --for-schedule` (or preview `schedule grant-iam`). Without `compute.instances.start` and `compute.instances.stop` permissions on `service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com` (via a least-privilege custom role or `roles/compute.instanceAdmin.v1`), schedules attach cleanly but silently fail to power VMs on/off.
 5. **Fresh VM SSH Warm-Up**: After `create`, wait ~10–15 seconds before running `bootstrap` or `ssh` so Debian cloud-init / `sshd` finishes first-boot key propagation.
 6. **Local Client Eligibility (Ask + Detect First)**: Before ever suggesting downloading Clash Verge Rev, **ask the user** whether they already have a proxy client AND run `client detect` (checks known clients + active loopback proxy ports). When exporting configs, **prefer a complete `.yaml` file for local file import** over raw single-line share URIs (which some clients fail to parse).
 
 ## Core Safety Rules (Always Enforce)
 
-1. **Cost-safe defaults on creation**: Always use `--network-tier=STANDARD` (200 GiB/month account-wide free internet egress), `--boot-disk-type=pd-standard` (default 10 GB), and **ephemeral external IPv4** (released when stopped). Never create `PREMIUM` network tier or reserve static external IPs unless the user explicitly asks and acknowledges the cost.
-2. **Prevent double-billing on region switches**: Before starting or creating a VM in a new region, stop other running managed VMs first (use `switch-region`, which enforces this automatically).
-3. **Always dry-run destructive or billable changes first when unsure**: Pass `--dry-run` to preview the exact `gcloud` commands and estimated monthly cost before executing `create`, `delete`, `switch-region`, or `schedule`.
-4. **Never claim GCP Billing Budgets auto-stop VMs**: Standard GCP Billing Budgets only send notifications (email/Pub/Sub) and do **not** stop VMs automatically. Always explain this boundary when discussing budgets.
-5. **Instance Schedule IAM prerequisite**: Native Compute Engine Instance Schedules require the Compute Engine Service Agent (`service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com`) to hold `roles/compute.instanceAdmin.v1` (or `compute.instances.start`/`stop`). Without it, policies attach cleanly but silently fail to power VMs on/off. Check and offer `schedule grant-iam`.
-6. **Never touch credentials or global OS settings**: Do not export or commit service-account JSON keys, do not modify unrelated GCP projects or production VMs (all VMs created by this skill are tagged `managed-by=gcp-vps-skill`), and never alter the user's global OS proxy settings.
-7. **Ask the user AND detect local clients before prompting any download**: Do NOT rely solely on hardcoded client fingerprints. Before recommending or installing Clash Verge Rev (or any similar open-source client), ALWAYS (a) run `client detect` (checks known clients plus active loopback proxy ports) AND (b) explicitly ask the user whether they already use a proxy/network client (including niche, closed-source, or portable apps that may be closed right now). If the user already has a compatible client, reuse it and generate a standalone config instead of downloading a duplicate. Only run `client install --yes` after explicit user confirmation.
+1. **Cost-safe & least-privilege defaults on creation**: Always use `--network-tier=STANDARD` (200 GiB/month account-wide free internet egress), `--boot-disk-type=pd-standard` (default 10 GB), **ephemeral external IPv4**, and `--no-service-account --no-scopes` (unless the user explicitly needs cloud API access from inside the VM). Never create `PREMIUM` network tier or reserve static external IPs unless explicitly requested. Note that **Spot/preemptible VMs are generally excluded from Google Cloud developer credit eligibility**; use regular on-demand `e2-micro` for credit-backed usage.
+2. **Strict managed-resource isolation & explicit confirmation**: Never modify, start/stop, bootstrap, tag, or delete unmanaged VMs without explicit user override (`--allow-unmanaged`). Destructive commands (`delete`, `schedule delete`, `firewall close`) require `--confirm-delete` (and always preview with `--dry-run` first, showing `project`, `instance_id`, and `autoDelete` status for ALL attached boot and data disks; `--keep-boot-disk` only preserves the boot disk—use `--keep-all-disks` to preserve extra data disks). `switch-region` strictly targets `managed-by=gcp-vps-skill` VMs, checks target name collisions before touching old VMs, detaches only genuine `instanceSchedulePolicy` policies from other managed VMs (both running and stopped) without touching unmanaged VM policies, attempts rollback on target failure, and warns that disks/data are not migrated.
+3. **Never fake pricing or silently accept unknown prerequisites**: For unsupported machine types or regions, `estimate` and `create` report `pricing_known: false` (`None`) instead of falling back to `e2-micro`. `preflight` and `doctor` return a non-zero exit code when any required gate is `FAIL` or `UNKNOWN`.
+4. **Never claim GCP Budgets auto-stop VMs or guarantee zero spend**: Standard GCP Billing Budgets only send delayed notifications, and spend caps do not stop existing compute/storage charges.
+5. **Least-privilege Instance Schedule IAM**: `schedule grant-iam` defaults to preview-only (and prints a least-privilege custom role option with only `compute.instances.start`/`stop`); it only executes project-level IAM binding when `--apply` is explicitly passed by an admin.
+6. **Never leak secrets or open public firewalls silently**: Never pass raw proxy credentials, passwords, or UUIDs into logs/previews (`export-profile` redacts secrets in `--dry-run` by default and writes owner-only files). `firewall open` requires explicit `--source-ranges` (and `--allow-public` for `0.0.0.0/0` or `::/0`) and lists all affected instances carrying `--tag`. `client update-ip` refuses to bulk-modify multi-node YAML files unless `--proxy-name` is specified.
+7. **Ask the user AND detect local clients before prompting any download**: Do NOT rely solely on hardcoded client fingerprints. Before recommending or installing Clash Verge Rev (or any similar open-source client), ALWAYS (a) ask the user whether they already use a proxy/network client AND (b) run `client detect` (checks known clients plus active loopback proxy ports). Prefer exporting a complete `.yaml` file for local file import over raw single-line share URIs. Only run `client install --yes` after explicit user confirmation.
 
 ## Standard Agent Workflow
 
@@ -84,10 +84,11 @@ Optional flags:
 # List VMs with IP, network tier, disk type, Spot status, and attached schedules
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py list
 
-# Start / stop / delete (zone is auto-resolved if VM name is unique)
+# Start / stop / delete (delete requires --confirm-delete; add --keep-boot-disk to preserve disk)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py start vps-tw
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py stop vps-tw
-python .agents/skills/gcp-vps-skill/scripts/gcpvps.py delete vps-tw
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py delete vps-tw --dry-run
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py delete vps-tw --confirm-delete
 
 # Safe region switch: stops other running managed VMs first, then starts (or creates) target
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py switch-region \
@@ -97,8 +98,8 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py switch-region \
 
 ### 5. Native Auto Start/Stop Schedules (Instance Schedules)
 ```bash
-# 1) Check/grant required IAM binding to Compute Engine Service Agent
-python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule grant-iam --dry-run
+# 1) Preview admin IAM commands (includes least-privilege custom role; add --apply only if admin approves)
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule grant-iam
 
 # 2) Create a regional schedule (e.g. start 08:00, stop 01:00 Beijing time)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule create \
@@ -121,10 +122,11 @@ After a VM is created, ask the user which optional modules they want, preview wi
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --preset basic --dry-run
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --bbr --swap 1024 --vnstat --fail2ban --harden-ssh
 
-# Tag-scoped VPC firewall rules (minimum privilege)
+# Tag-scoped VPC firewall rules (--source-ranges required; 0.0.0.0/0 requires --allow-public)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall list
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall open \
-  --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge --instance vps-tw --dry-run
+  --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge \
+  --source-ranges 0.0.0.0/0 --allow-public --instance vps-tw --dry-run
 
 # Routine health check (or add --upgrade for apt upgrade)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py maintain vps-tw

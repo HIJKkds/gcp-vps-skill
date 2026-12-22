@@ -63,7 +63,9 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py estimate \
 
 ### 2. 防坑建机（默认锁死安全配置）
 
-`create` 默认强制注入 `--network-tier=STANDARD`（每账号每月 200 GiB 免费出站）、`--boot-disk-type=pd-standard`（10 GiB）、临时外部 IPv4 及 `managed-by=gcp-vps-skill` 标签；误传 `PREMIUM` 或 SSD 盘会被安全护栏拦截。
+`create` 默认强制注入 `--network-tier=STANDARD`（每结算账号跨区共享每月 200 GiB 免费出站）、`--boot-disk-type=pd-standard`（10 GiB）、临时外部 IPv4、`--no-service-account --no-scopes`（最小权限，不挂项目默认服务账号）及 `managed-by=gcp-vps-skill` 标签；误传 `PREMIUM` 或 SSD 盘会被安全护栏拦截，未知机型直接标记“无法估价”绝不回退套用低价估算。
+
+*(注：Spot / 抢占式实例在 Google Cloud 开发者赠金标准排除项中，如依赖每月赠金抵扣，请保持默认的普通按需 `e2-micro`。)*
 
 ```bash
 # 先 dry-run 预览命令与 16h/24h 月估算
@@ -102,8 +104,8 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py switch-region \
 原生定时策略由 Google Cloud 后台执行，本地电脑关机也会按时启停。
 
 ```bash
-# 1) 首次使用前，给 Compute Engine Service Agent 补齐启停权限（否则策略挂上也会静默失效）
-python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule grant-iam --dry-run
+# 1) 预览 Compute Engine Service Agent 授权命令（默认只给预览与最小权限自定义角色方案；确需直接应用 instanceAdmin.v1 才追加 --apply）
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule grant-iam
 
 # 2) 创建区域定时策略（示例：北京时间早 8 点开机、凌晨 1 点关机）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule create \
@@ -126,9 +128,10 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule attach \
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --preset basic --dry-run
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --bbr --swap 1024 --vnstat --fail2ban --harden-ssh
 
-# 按标签精细管理防火墙端口（最小权限原则）
+# 按标签精细管理防火墙端口（必须显式指定 --source-ranges；全网放行需显式加 --allow-public）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall open \
-  --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge --instance vps-tw --dry-run
+  --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge \
+  --source-ranges 0.0.0.0/0 --allow-public --instance vps-tw --dry-run
 
 # 一键远程巡检（负载/内存/Swap/磁盘/BBR/流量；追加 --upgrade 可同步做系统更新）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py maintain vps-tw
