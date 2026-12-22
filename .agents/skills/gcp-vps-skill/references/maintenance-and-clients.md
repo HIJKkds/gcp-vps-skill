@@ -35,16 +35,18 @@
 
 ## 3. 开源客户端接入规范（先检后装 + 临时 IP 自动同步）
 
-### 3.1 强制“先检测、再决定是否提示下载”
-在引导用户下载 Clash Verge Rev 等开源客户端前，Agent **必须先执行**：
+### 3.1 强制“先问用户 + 本机检测”双保险，再决定是否提示下载
+由于用户可能安装了便携版、小众客户端或当前未启动的代理软件，**不能只依赖脚本里的硬编码指纹库**。在引导用户下载 Clash Verge Rev 等开源客户端前，Agent **必须同时完成两步**：
+1. 先向用户确认：“你本机是否已经有常用的代理/节点客户端（如 Clash Verge、Nodex、Mihomo Party、FlClash、v2rayN 等）？”
+2. 执行本机探测（同时扫描常见客户端指纹与活跃本地回环代理端口）：
 ```bash
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
 ```
-- 会自动扫描本机是否已安装或正在运行以下常见开源客户端：
-  - Clash/Mihomo 生态：**Clash Verge Rev**、Clash Party / Mihomo Party、FlClash、Clash Nyanpasu、Mihomo CLI
+- 会自动扫描本机是否已安装或正在运行以下常见客户端，以及 Windows/环境变量里是否已有活跃本地代理端口：
+  - Clash/Mihomo 生态：**Clash Verge Rev**、Nodex、Clash Party / Mihomo Party、FlClash、Clash Nyanpasu、Clash for Windows、Mihomo CLI
   - sing-box / v2ray 生态：**v2rayN**、Hiddify、NekoRay / NekoBox、sing-box CLI
-- **如果本机已存在同类客户端**：直接复用现有软件，不重复下载。
-- **如果本机没有任何客户端**：先向用户展示官方开源地址与安装命令预览（`client install --dry-run`），征得用户明确同意后再执行 `client install --yes`（Windows 走 `winget install --exact --id ClashVergeRev.ClashVergeRev`，macOS 走 `brew install --cask clash-verge-rev`）。
+- **如果用户已有或本机检测到同类客户端 / 活跃代理**：直接复用现有软件，不重复下载。
+- **如果用户确认没有且本机未检测到**：先向用户展示官方开源地址与安装命令预览（`client install --dry-run`），征得用户明确同意后再执行 `client install --yes`（Windows 走 `winget install --exact --id ClashVergeRev.ClashVergeRev`，macOS 走 `brew install --cask clash-verge-rev`）。
 
 ### 3.2 解决“临时 IP + 定时开关机”每天换 IP 的痛点
 因为保留静态外部 IPv4 关机闲置会收 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**。每天开机后 IP 变化时，只需：

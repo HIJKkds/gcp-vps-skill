@@ -8,6 +8,9 @@
 *service-account*.json
 gcloud-key*.json
 
+# Local user profiles (never commit personal node configs)
+profiles/
+
 # OS & editor
 .DS_Store
 Thumbs.db

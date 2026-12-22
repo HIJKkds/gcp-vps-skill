@@ -1437,10 +1437,10 @@ def cmd_traffic(
         zone = resolve_instance_zone(runner, args.instance, args.zone)
         remote_cmd = (
             "if command -v vnstat >/dev/null 2>&1; then "
-            "echo 'MODE=vnstat'; vnstat --oneline b; "
-            "else echo 'MODE=proc'; "
-            "awk 'NR>2 && $1 !~ /^lo:/ {print $1, \"rx_bytes=\"$2, \"tx_bytes=\"$10}' /proc/net/dev; "
-            "fi"
+            "echo 'MODE=vnstat'; vnstat --oneline b 2>/dev/null || true; "
+            "fi; "
+            "echo 'MODE=proc'; "
+            "awk 'NR>2 && $1 !~ /^lo:/ {print $1, \"rx_bytes=\"$2, \"tx_bytes=\"$10}' /proc/net/dev"
         )
         ssh_args = vps_ops.format_ssh_command(args.instance, zone, remote_cmd)
         if args.dry_run:

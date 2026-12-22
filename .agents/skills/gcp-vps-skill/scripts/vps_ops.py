@@ -4,6 +4,7 @@ for gcp-vps-skill (zero third-party dependencies, Python 3.10+ stdlib only).
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import json
 import re
@@ -51,6 +52,7 @@ def build_bootstrap_script(
     """Generate an idempotent POSIX shell script for Debian/Ubuntu VPS initialization."""
     steps: list[str] = [
         "set -euo pipefail",
+        'export PATH="$PATH:/usr/sbin:/sbin"',
         "export DEBIAN_FRONTEND=noninteractive",
         "echo '[gcp-vps-skill] Starting post-provisioning bootstrap...'",
     ]
@@ -118,7 +120,9 @@ def build_maintain_script(run_upgrade: bool = False) -> str:
     """Build a read-only health/traffic inspection script (plus optional apt upgrade)."""
     lines = [
         "set -euo pipefail",
+        'export PATH="$PATH:/usr/sbin:/sbin"',
         "echo '=== HOST ==='",
+        "whoami",
         "uname -srm",
         "uptime -p 2>/dev/null || uptime",
         "echo '=== MEMORY ==='",
@@ -348,10 +352,19 @@ def compute_time_window(days: int | None = None, now_utc: dt.datetime | None = N
     )
 
 
+def encode_remote_script(script: str) -> str:
+    """Encode multi-line POSIX shell scripts as single-line Base64 so Windows gcloud.cmd
+    never mangles newlines or quotes when forwarding --command."""
+    if "\n" not in script and "\r" not in script and '"' not in script:
+        return script
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return f"echo {b64} | base64 -d | bash"
+
+
 def format_ssh_command(instance: str, zone: str, remote_command: str | None = None) -> list[str]:
     args = ["compute", "ssh", instance, f"--zone={zone}"]
     if remote_command:
-        args.extend(["--command", remote_command])
+        args.extend(["--command", encode_remote_script(remote_command)])
     return args
 
 

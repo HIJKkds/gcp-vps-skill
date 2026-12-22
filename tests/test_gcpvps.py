@@ -364,6 +364,10 @@ class TestPostProvisionAndTraffic(unittest.TestCase):
         self.assertIn("vnstat", script)
         self.assertIn("fail2ban", script)
         self.assertIn("sshd -t", script)
+        encoded = vps_ops.encode_remote_script(script)
+        self.assertNotIn("\n", encoded)
+        self.assertTrue(encoded.startswith("echo "))
+        self.assertTrue(encoded.endswith(" | base64 -d | bash"))
 
     def test_bootstrap_requires_at_least_one_module(self) -> None:
         runner = gcpvps.GcloudRunner(project="p1", exec_func=FakeGcloud(), gcloud_bin="gcloud")

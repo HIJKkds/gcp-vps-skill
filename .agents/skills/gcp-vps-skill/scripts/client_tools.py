@@ -53,6 +53,20 @@ KNOWN_CLIENTS: tuple[ClientSpec, ...] = (
         brew_cask="clash-verge-rev",
     ),
     ClientSpec(
+        id="nodex",
+        name="Nodex",
+        family="mihomo/clash",
+        binaries=("nodex", "nodex.exe"),
+        process_names=("nodex.exe", "nodex-corehost.exe"),
+        windows_paths=(
+            r"%ProgramFiles%\Nodex\nodex.exe",
+            r"%LOCALAPPDATA%\Programs\Nodex\nodex.exe",
+        ),
+        macos_apps=("Nodex.app",),
+        linux_paths=(),
+        github_releases="https://github.com/clash-verge-rev/clash-verge-rev/releases",
+    ),
+    ClientSpec(
         id="clash-for-windows",
         name="Clash for Windows",
         family="clash",
