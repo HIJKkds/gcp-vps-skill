@@ -1244,8 +1244,8 @@ def _resolve_active_project(runner: GcloudRunner) -> str:
 
 def cmd_ssh(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
     zone = resolve_instance_zone(runner, args.instance, args.zone)
-    ssh_args = vps_ops.format_ssh_command(args.instance, zone, args.command)
-    if args.dry_run or not args.command:
+    ssh_args = vps_ops.format_ssh_command(args.instance, zone, args.remote_command)
+    if args.dry_run or not args.remote_command:
         return {
             "dry_run": True,
             "instance": args.instance,
@@ -2011,7 +2011,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ssh.add_argument("instance", help="VM instance name")
     p_ssh.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
-    p_ssh.add_argument("--command", help="Remote command to run (omit to print interactive command)")
+    p_ssh.add_argument(
+        "--command",
+        dest="remote_command",
+        help="Remote command to run (omit to print interactive command)",
+    )
     p_ssh.add_argument("--dry-run", action="store_true")
 
     p_boot = subparsers.add_parser(

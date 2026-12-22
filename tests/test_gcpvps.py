@@ -314,6 +314,10 @@ class TestMockedWorkflows(unittest.TestCase):
         a3 = parser.parse_args(["schedule", "create", "--name", "s1", "--region", "asia-east1", "--stop-cron", "0 1 * * *", "--json"])
         self.assertTrue(a3.json)
 
+        a4 = parser.parse_args(["ssh", "vps-usw1", "--zone", "us-west1-b", "--command", "uname -a", "--dry-run"])
+        self.assertEqual(a4.command, "ssh")
+        self.assertEqual(a4.remote_command, "uname -a")
+
     def test_projects_with_billing_and_compute_api_error_translation(self) -> None:
         fake = FakeGcloud(
             {
