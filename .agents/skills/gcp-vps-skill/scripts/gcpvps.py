@@ -16,6 +16,13 @@ import subprocess
 import sys
 from typing import Any, Callable, Sequence
 
+_SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import client_tools  # noqa: E402
+import vps_ops  # noqa: E402
+
 MANAGED_LABEL_KEY = "managed-by"
 MANAGED_LABEL_VALUE = "gcp-vps-skill"
 HOURS_PER_MONTH = 730.0
@@ -1222,6 +1229,464 @@ def cmd_audit(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]
     return analyze_audit(instances, disks, addresses)
 
 
+def _resolve_active_project(runner: GcloudRunner) -> str:
+    if runner.project:
+        return runner.project
+    res = runner.run(["config", "get-value", "project"], include_project=False)
+    project = res.stdout.strip()
+    if not project or project == "(unset)":
+        raise GcpVpsError(
+            "未设置默认 GCP 项目。请先运行 `python gcpvps.py projects --with-billing` 并用 `set-project` 选定项目，或传入 `--project`。"
+        )
+    runner.project = project
+    return project
+
+
+def cmd_ssh(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    zone = resolve_instance_zone(runner, args.instance, args.zone)
+    ssh_args = vps_ops.format_ssh_command(args.instance, zone, args.command)
+    if args.dry_run or not args.command:
+        return {
+            "dry_run": True,
+            "instance": args.instance,
+            "zone": zone,
+            "command": ["gcloud", *ssh_args],
+            "note": "未传入 `--command` 时默认输出可直接在终端执行的交互式 SSH 命令。",
+        }
+    res = runner.run(ssh_args)
+    return {
+        "dry_run": False,
+        "instance": args.instance,
+        "zone": zone,
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+    }
+
+
+def cmd_bootstrap(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    enable_bbr = args.bbr
+    swap_mb = args.swap
+    install_vnstat = args.vnstat
+    unattended_upgrades = args.unattended_upgrades
+    install_fail2ban = args.fail2ban
+    harden_ssh = args.harden_ssh
+
+    if args.preset == "basic":
+        enable_bbr = True
+        swap_mb = swap_mb or 1024
+        install_vnstat = True
+        unattended_upgrades = True
+
+    if not any([enable_bbr, swap_mb > 0, install_vnstat, unattended_upgrades, install_fail2ban, harden_ssh]):
+        raise GcpVpsError(
+            "请至少勾选一个初始化模块（例如 `--preset basic`，或单独传入 `--bbr`、`--swap 1024`、`--vnstat`、`--unattended-upgrades`、`--fail2ban`、`--harden-ssh`）。"
+        )
+    if swap_mb < 0 or swap_mb > 8192:
+        raise GcpVpsError("--swap 范围必须在 0 到 8192 MB 之间（e2-micro 建议 1024 或 2048）。")
+
+    zone = resolve_instance_zone(runner, args.instance, args.zone)
+    script = vps_ops.build_bootstrap_script(
+        enable_bbr=enable_bbr,
+        swap_mb=swap_mb,
+        install_vnstat=install_vnstat,
+        unattended_upgrades=unattended_upgrades,
+        install_fail2ban=install_fail2ban,
+        harden_ssh=harden_ssh,
+    )
+    ssh_args = vps_ops.format_ssh_command(args.instance, zone, script)
+
+    modules = {
+        "bbr": enable_bbr,
+        "swap_mb": swap_mb,
+        "vnstat": install_vnstat,
+        "unattended_upgrades": unattended_upgrades,
+        "fail2ban": install_fail2ban,
+        "harden_ssh": harden_ssh,
+    }
+    if args.dry_run:
+        return {
+            "dry_run": True,
+            "instance": args.instance,
+            "zone": zone,
+            "modules": modules,
+            "remote_script": script,
+            "command": ["gcloud", *ssh_args],
+        }
+
+    res = runner.run(ssh_args)
+    return {
+        "dry_run": False,
+        "instance": args.instance,
+        "zone": zone,
+        "modules": modules,
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+    }
+
+
+def cmd_maintain(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    zone = resolve_instance_zone(runner, args.instance, args.zone)
+    script = vps_ops.build_maintain_script(run_upgrade=args.upgrade)
+    ssh_args = vps_ops.format_ssh_command(args.instance, zone, script)
+    if args.dry_run:
+        return {
+            "dry_run": True,
+            "instance": args.instance,
+            "zone": zone,
+            "upgrade": args.upgrade,
+            "remote_script": script,
+            "command": ["gcloud", *ssh_args],
+        }
+    res = runner.run(ssh_args)
+    return {
+        "dry_run": False,
+        "instance": args.instance,
+        "zone": zone,
+        "upgrade": args.upgrade,
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+    }
+
+
+def cmd_firewall_list(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]:
+    raw = runner.run_json(["compute", "firewall-rules", "list"]) or []
+    rules = []
+    for r in raw:
+        rules.append(
+            {
+                "name": r.get("name", ""),
+                "direction": r.get("direction", ""),
+                "allowed": r.get("allowed") or [],
+                "target_tags": r.get("targetTags") or [],
+                "source_ranges": r.get("sourceRanges") or [],
+                "disabled": bool(r.get("disabled")),
+            }
+        )
+    return {"firewall_rules": rules}
+
+
+def cmd_firewall_open(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    rule_name = vps_ops.validate_firewall_rule_name(args.name, GcpVpsError)
+    ports = vps_ops.validate_ports_spec(args.ports, GcpVpsError)
+    create_args = [
+        "compute",
+        "firewall-rules",
+        "create",
+        rule_name,
+        "--direction=INGRESS",
+        "--action=ALLOW",
+        f"--rules={ports}",
+        f"--target-tags={args.tag}",
+        f"--source-ranges={args.source_ranges}",
+        "--description=Managed by gcp-vps-skill",
+    ]
+    commands = [["gcloud", *create_args]]
+    tag_args: list[str] | None = None
+    zone: str | None = None
+    if args.instance:
+        zone = resolve_instance_zone(runner, args.instance, args.zone)
+        tag_args = [
+            "compute",
+            "instances",
+            "add-tags",
+            args.instance,
+            f"--zone={zone}",
+            f"--tags={args.tag}",
+        ]
+        commands.append(["gcloud", *tag_args])
+
+    if args.dry_run:
+        return {
+            "dry_run": True,
+            "rule": rule_name,
+            "ports": ports,
+            "tag": args.tag,
+            "commands": commands,
+        }
+
+    runner.run(create_args)
+    if tag_args is not None:
+        runner.run(tag_args)
+    return {
+        "dry_run": False,
+        "rule": rule_name,
+        "ports": ports,
+        "tag": args.tag,
+        "attached_instance": f"{args.instance} ({zone})" if args.instance else None,
+    }
+
+
+def cmd_firewall_close(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    rule_name = vps_ops.validate_firewall_rule_name(args.name, GcpVpsError)
+    del_args = ["compute", "firewall-rules", "delete", rule_name, "--quiet"]
+    if args.dry_run:
+        return {"dry_run": True, "rule": rule_name, "command": ["gcloud", *del_args]}
+    runner.run(del_args)
+    return {"dry_run": False, "deleted_rule": rule_name}
+
+
+def cmd_traffic(
+    runner: GcloudRunner,
+    args: argparse.Namespace,
+    *,
+    http_get: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if args.via_ssh:
+        if not args.instance:
+            raise GcpVpsError("使用 `--via-ssh` 读取机内网卡流量时必须指定 `--instance <实例名>`。")
+        zone = resolve_instance_zone(runner, args.instance, args.zone)
+        remote_cmd = (
+            "if command -v vnstat >/dev/null 2>&1; then "
+            "echo 'MODE=vnstat'; vnstat --oneline b; "
+            "else echo 'MODE=proc'; "
+            "awk 'NR>2 && $1 !~ /^lo:/ {print $1, \"rx_bytes=\"$2, \"tx_bytes=\"$10}' /proc/net/dev; "
+            "fi"
+        )
+        ssh_args = vps_ops.format_ssh_command(args.instance, zone, remote_cmd)
+        if args.dry_run:
+            return {"dry_run": True, "source": "ssh", "command": ["gcloud", *ssh_args]}
+        res = runner.run(ssh_args)
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if lines and lines[0] == "MODE=vnstat" and len(lines) >= 2:
+            parsed = vps_ops.parse_vnstat_oneline(lines[1])
+            if parsed:
+                month_tx = parsed["month"]["tx_gib"]
+                pct = round((month_tx / vps_ops.STANDARD_FREE_EGRESS_GIB) * 100.0, 1)
+                return {
+                    "source": "vnstat-ssh",
+                    "instance": args.instance,
+                    "zone": zone,
+                    "vnstat": parsed,
+                    "month_egress_gib": month_tx,
+                    "standard_free_limit_gib": vps_ops.STANDARD_FREE_EGRESS_GIB,
+                    "free_quota_used_pct": pct,
+                    "status": "CRITICAL" if pct >= 90 else ("WARN" if pct >= 70 else "OK"),
+                }
+        proc_stats = vps_ops.parse_proc_net_dev(res.stdout)
+        return {
+            "source": "proc-net-dev-ssh",
+            "instance": args.instance,
+            "zone": zone,
+            "interfaces_since_boot": proc_stats,
+            "note": "机内未安装 vnstat，当前仅显示本次开机以来的网卡累计字节。建议运行 `bootstrap --vnstat` 开启按月持久化统计。",
+        }
+
+    project = _resolve_active_project(runner)
+    start_iso, end_iso = vps_ops.compute_time_window(days=args.days)
+    if args.dry_run:
+        return {
+            "dry_run": True,
+            "source": "cloud-monitoring",
+            "project": project,
+            "instance": args.instance,
+            "interval": {"start": start_iso, "end": end_iso},
+            "metrics": [
+                "compute.googleapis.com/instance/network/sent_bytes_count",
+                "compute.googleapis.com/instance/network/received_bytes_count",
+            ],
+        }
+
+    token_res = runner.run(["auth", "print-access-token"], include_project=False)
+    token = token_res.stdout.strip()
+    if not token:
+        raise GcpVpsError("无法获取 gcloud access token，请先运行 `gcloud auth login`。")
+
+    sent = vps_ops.query_monitoring_series(
+        project,
+        token,
+        "compute.googleapis.com/instance/network/sent_bytes_count",
+        start_iso,
+        end_iso,
+        instance_name=args.instance,
+        http_get=http_get,
+        error_cls=GcpVpsError,
+    )
+    received = vps_ops.query_monitoring_series(
+        project,
+        token,
+        "compute.googleapis.com/instance/network/received_bytes_count",
+        start_iso,
+        end_iso,
+        instance_name=args.instance,
+        http_get=http_get,
+        error_cls=GcpVpsError,
+    )
+    summary = vps_ops.summarize_monitoring_timeseries(sent, received)
+    summary["source"] = "cloud-monitoring"
+    summary["project"] = project
+    summary["interval"] = {"start": start_iso, "end": end_iso}
+    return summary
+
+
+def cmd_client_detect(_runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]:
+    return client_tools.detect_local_clients()
+
+
+def cmd_client_install(_runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    if args.client not in client_tools.CLIENT_MAP:
+        raise GcpVpsError(
+            f"不支持的客户端 `{args.client}`，可选: {', '.join(client_tools.CLIENT_MAP)}"
+        )
+
+    detection = client_tools.detect_local_clients()
+    if detection["has_existing_client"] and not args.force:
+        names = ", ".join(d["name"] for d in detection["detected"])
+        reason = (
+            f"已存在同类客户端（{names}）"
+            if names
+            else f"已启用本地代理（{detection.get('active_local_proxy')}）"
+        )
+        return {
+            "installed": False,
+            "skipped_existing": True,
+            "active_local_proxy": detection.get("active_local_proxy"),
+            "detected": detection["detected"],
+            "message": f"检测到本机{reason}，已跳过下载避免重复安装。如仍需额外安装开源客户端，请显式追加 `--force`。",
+        }
+
+    spec = client_tools.CLIENT_MAP[args.client]
+    install_cmd = client_tools.get_install_command(args.client)
+    if not install_cmd:
+        return {
+            "installed": False,
+            "manual_download_required": True,
+            "client": spec.name,
+            "github_releases": spec.github_releases,
+            "message": f"当前系统暂无 `{spec.name}` 的自动包管理器命令，请前往官方 Releases 下载：{spec.github_releases}",
+        }
+
+    if args.dry_run or not args.yes:
+        return {
+            "dry_run": True,
+            "client": spec.name,
+            "github_releases": spec.github_releases,
+            "command": install_cmd,
+            "note": "确认下载并安装请追加 `--yes`（去掉 `--dry-run`）。",
+        }
+
+    completed = subprocess.run(
+        install_cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise GcpVpsError(
+            f"安装 {spec.name} 失败 (exit {completed.returncode})：{(completed.stderr or completed.stdout).strip()}\n"
+            f"可改用官方 Releases 手动下载：{spec.github_releases}"
+        )
+    return {
+        "dry_run": False,
+        "installed": True,
+        "client": spec.name,
+        "command": install_cmd,
+        "stdout": completed.stdout[-500:],
+    }
+
+
+def cmd_client_export_profile(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    server = args.server
+    zone: str | None = None
+    if not server:
+        if not args.instance:
+            raise GcpVpsError("请传入 `--instance <实例名>` 自动获取公网 IP，或直接传入 `--server <IP/域名>`。")
+        zone = resolve_instance_zone(runner, args.instance, args.zone)
+        described = runner.run_json(
+            ["compute", "instances", "describe", args.instance, f"--zone={zone}"]
+        )
+        norm = normalize_instance(described) if isinstance(described, dict) else {}
+        server = norm.get("external_ip")
+        if not server:
+            raise GcpVpsError(f"实例 `{args.instance}` 当前未分配外部公网 IP（可能处于关机状态）。")
+
+    proxy_name = args.proxy_name or (args.instance or "gcp-vps")
+    yaml_text = client_tools.generate_clash_profile_template(
+        proxy_name=proxy_name,
+        server=server,
+        port=args.port,
+        proxy_type=args.type,
+        username=args.username,
+        password=args.password,
+        cipher=args.cipher,
+        uuid=args.uuid,
+        sni=args.sni,
+    )
+    if args.output and not args.dry_run:
+        out_path = pathlib.Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(yaml_text, encoding="utf-8")
+        return {
+            "written": True,
+            "output_path": str(out_path.resolve()),
+            "server": server,
+            "proxy_name": proxy_name,
+            "type": args.type,
+            "port": args.port,
+        }
+    return {
+        "written": False,
+        "dry_run": args.dry_run,
+        "server": server,
+        "proxy_name": proxy_name,
+        "type": args.type,
+        "port": args.port,
+        "yaml": yaml_text,
+    }
+
+
+def cmd_client_update_ip(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
+    profile_path = pathlib.Path(args.profile)
+    if not profile_path.is_file():
+        raise GcpVpsError(f"配置文件不存在：{profile_path}")
+
+    new_ip = args.server
+    zone: str | None = None
+    if not new_ip:
+        if not args.instance:
+            raise GcpVpsError("请指定 `--instance <实例名>`（或手动传 `--server <新IP>`）。")
+        zone = resolve_instance_zone(runner, args.instance, args.zone)
+        described = runner.run_json(
+            ["compute", "instances", "describe", args.instance, f"--zone={zone}"]
+        )
+        norm = normalize_instance(described) if isinstance(described, dict) else {}
+        new_ip = norm.get("external_ip")
+        if not new_ip:
+            raise GcpVpsError(f"实例 `{args.instance}` 当前没有外部公网 IP（请先开机）。")
+
+    original = profile_path.read_text(encoding="utf-8")
+    updated, count = client_tools.update_yaml_server_ip(
+        original, new_ip, proxy_name=args.proxy_name
+    )
+    if count == 0:
+        raise GcpVpsError(
+            f"未在 `{profile_path}` 中找到匹配的 `server:` 字段"
+            + (f"（proxy_name=`{args.proxy_name}`）" if args.proxy_name else "")
+            + "。"
+        )
+
+    if args.dry_run:
+        return {
+            "dry_run": True,
+            "profile": str(profile_path),
+            "new_ip": new_ip,
+            "matched_entries": count,
+        }
+
+    backup_path = profile_path.with_suffix(profile_path.suffix + ".bak")
+    backup_path.write_text(original, encoding="utf-8")
+    profile_path.write_text(updated, encoding="utf-8")
+    return {
+        "dry_run": False,
+        "profile": str(profile_path),
+        "backup": str(backup_path),
+        "new_ip": new_ip,
+        "updated_entries": count,
+    }
+
+
 def print_human(command: str, data: dict[str, Any]) -> None:
     if command == "doctor":
         print(f"Doctor 状态: {'PASS' if data['ok'] else 'NEEDS_ACTION'}")
@@ -1300,6 +1765,39 @@ def print_human(command: str, data: dict[str, Any]) -> None:
         )
         for f in data["findings"]:
             print(f"  [{f['severity']}] {f['code']} ({f['resource']}): {f['message']}")
+        return
+
+    if command == "traffic" and data.get("source") == "cloud-monitoring" and not data.get("dry_run"):
+        iv = data.get("interval") or {}
+        print(
+            f"出站流量统计 [{data['status']}] ({iv.get('start', '?')} ~ {iv.get('end', '?')}):"
+        )
+        print(
+            f"  合计出站: {data['total_egress_gib']:.3f} GiB / {data['standard_free_limit_gib']:.0f} GiB "
+            f"({data['free_quota_used_pct']:.1f}%) | 剩余免费额度约 {data['remaining_free_gib']:.3f} GiB | "
+            f"入站(免费): {data['total_ingress_gib']:.3f} GiB"
+        )
+        for inst in data.get("instances") or []:
+            print(
+                f"  - {inst['instance_name']} ({inst['zone']}): "
+                f"出站 {inst['egress_gib']:.3f} GiB | 入站 {inst['ingress_gib']:.3f} GiB"
+            )
+        if data.get("note"):
+            print(f"  [注] {data['note']}")
+        return
+
+    if command == "client" and "has_existing_client" in data:
+        print(f"本地客户端检测 ({data['os']}):")
+        if data["detected"]:
+            for d in data["detected"]:
+                st = "运行中" if d["running"] else "已安装"
+                p_hint = d["paths"][0] if d["paths"] else "-"
+                print(f"  - {d['name']} [{st}] ({d['family']}) | {p_hint}")
+        else:
+            print("  (未匹配到常见开源代理客户端安装路径)")
+        if data.get("active_local_proxy"):
+            print(f"  [活跃本地代理] {data['active_local_proxy']}")
+        print(f"  建议: {data['advice']}")
         return
 
     print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -1487,6 +1985,125 @@ def build_parser() -> argparse.ArgumentParser:
         help="Audit GCP project for cost leaks and billing traps",
     )
 
+    p_ssh = subparsers.add_parser(
+        "ssh",
+        parents=[common],
+        help="Run a remote command over gcloud SSH or print interactive SSH command",
+    )
+    p_ssh.add_argument("instance", help="VM instance name")
+    p_ssh.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
+    p_ssh.add_argument("--command", help="Remote command to run (omit to print interactive command)")
+    p_ssh.add_argument("--dry-run", action="store_true")
+
+    p_boot = subparsers.add_parser(
+        "bootstrap",
+        parents=[common],
+        help="Post-provisioning modular VM setup (BBR, Swap, vnstat, security hardening)",
+    )
+    p_boot.add_argument("instance", help="VM instance name")
+    p_boot.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
+    p_boot.add_argument(
+        "--preset",
+        choices=["basic"],
+        help="basic = --bbr --swap 1024 --vnstat --unattended-upgrades",
+    )
+    p_boot.add_argument("--bbr", action="store_true", help="Enable Linux TCP BBR + fq qdisc")
+    p_boot.add_argument("--swap", type=int, default=0, help="Create swapfile in MB (e.g. 1024 for e2-micro)")
+    p_boot.add_argument("--vnstat", action="store_true", help="Install & enable vnstat traffic tracker")
+    p_boot.add_argument("--unattended-upgrades", action="store_true", help="Enable automatic security updates")
+    p_boot.add_argument("--fail2ban", action="store_true", help="Install & enable fail2ban for SSH")
+    p_boot.add_argument("--harden-ssh", action="store_true", help="Disable SSH password auth (keep keys)")
+    p_boot.add_argument("--dry-run", action="store_true")
+
+    p_maint = subparsers.add_parser(
+        "maintain",
+        parents=[common],
+        help="Inspect remote VM health, memory/swap, disk, BBR, traffic, and optional apt upgrade",
+    )
+    p_maint.add_argument("instance", help="VM instance name")
+    p_maint.add_argument("--zone", help="VM zone (auto-resolved if omitted)")
+    p_maint.add_argument("--upgrade", action="store_true", help="Also run apt-get upgrade & autoremove")
+    p_maint.add_argument("--dry-run", action="store_true")
+
+    p_fw = subparsers.add_parser(
+        "firewall",
+        parents=[common],
+        help="Manage tag-scoped VPC firewall rules",
+    )
+    fw_sub = p_fw.add_subparsers(dest="firewall_action", required=True)
+    fw_sub.add_parser("list", parents=[common], help="List VPC firewall rules")
+    p_fwo = fw_sub.add_parser("open", parents=[common], help="Open specific ports for a network tag")
+    p_fwo.add_argument("--name", required=True, help="Firewall rule name")
+    p_fwo.add_argument("--ports", required=True, help="Port spec, e.g. tcp:443 or tcp:443,udp:443")
+    p_fwo.add_argument("--tag", required=True, help="Target network tag")
+    p_fwo.add_argument("--source-ranges", default="0.0.0.0/0")
+    p_fwo.add_argument("--instance", help="Optionally attach --tag to this VM instance")
+    p_fwo.add_argument("--zone", help="VM zone when --instance is provided")
+    p_fwo.add_argument("--dry-run", action="store_true")
+    p_fwc = fw_sub.add_parser("close", parents=[common], help="Delete a VPC firewall rule")
+    p_fwc.add_argument("--name", required=True, help="Firewall rule name")
+    p_fwc.add_argument("--dry-run", action="store_true")
+
+    p_tr = subparsers.add_parser(
+        "traffic",
+        parents=[common],
+        help="Check monthly/recent VM egress traffic against the 200 GiB Standard Tier free quota",
+    )
+    p_tr.add_argument("--instance", help="Filter by VM instance name (required for --via-ssh)")
+    p_tr.add_argument("--zone", help="VM zone (for --via-ssh)")
+    p_tr.add_argument("--days", type=int, help="Lookback N days instead of month-to-date (Cloud Monitoring)")
+    p_tr.add_argument("--via-ssh", action="store_true", help="Read on-box vnstat / /proc/net/dev via SSH")
+    p_tr.add_argument("--dry-run", action="store_true")
+
+    p_cli = subparsers.add_parser(
+        "client",
+        parents=[common],
+        help="Detect local open-source clients (Clash Verge Rev etc.), guide install, and sync ephemeral IP",
+    )
+    cli_sub = p_cli.add_subparsers(dest="client_action", required=True)
+    cli_sub.add_parser("detect", parents=[common], help="Scan local machine for existing proxy clients")
+
+    p_ci = cli_sub.add_parser(
+        "install",
+        parents=[common],
+        help="Guide or install an open-source client (checks existing clients first)",
+    )
+    p_ci.add_argument("--client", default="clash-verge-rev", choices=list(client_tools.CLIENT_MAP))
+    p_ci.add_argument("--force", action="store_true", help="Allow installing even if another client exists")
+    p_ci.add_argument("--yes", action="store_true", help="Actually run package manager install")
+    p_ci.add_argument("--dry-run", action="store_true")
+
+    p_ce = cli_sub.add_parser(
+        "export-profile",
+        parents=[common],
+        help="Generate a standalone Clash Verge / Mihomo YAML profile template for your VPS",
+    )
+    p_ce.add_argument("--instance", help="VM name to auto-fetch current external IP")
+    p_ce.add_argument("--zone", help="VM zone")
+    p_ce.add_argument("--server", help="Manual server IP/domain override")
+    p_ce.add_argument("--proxy-name", help="Node display name in YAML")
+    p_ce.add_argument("--type", default="socks5", help="Protocol type (e.g. socks5, http, ss, trojan, vless, hysteria2)")
+    p_ce.add_argument("--port", type=int, default=1080)
+    p_ce.add_argument("--username")
+    p_ce.add_argument("--password")
+    p_ce.add_argument("--cipher")
+    p_ce.add_argument("--uuid")
+    p_ce.add_argument("--sni")
+    p_ce.add_argument("--output", help="Write YAML template to this file path")
+    p_ce.add_argument("--dry-run", action="store_true")
+
+    p_cu = cli_sub.add_parser(
+        "update-ip",
+        parents=[common],
+        help="Sync a VM's latest ephemeral external IP into a local Clash/Mihomo YAML profile (creates .bak)",
+    )
+    p_cu.add_argument("--profile", required=True, help="Path to local YAML profile file")
+    p_cu.add_argument("--instance", help="VM instance name to read live external IP")
+    p_cu.add_argument("--zone", help="VM zone")
+    p_cu.add_argument("--server", help="Manual new IP/host override")
+    p_cu.add_argument("--proxy-name", help="Only update the node matching this proxy name")
+    p_cu.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -1528,6 +2145,32 @@ def dispatch(args: argparse.Namespace, runner: GcloudRunner) -> dict[str, Any]:
             return cmd_schedule_grant_iam(runner, args)
     if cmd == "audit":
         return cmd_audit(runner, args)
+    if cmd == "ssh":
+        return cmd_ssh(runner, args)
+    if cmd == "bootstrap":
+        return cmd_bootstrap(runner, args)
+    if cmd == "maintain":
+        return cmd_maintain(runner, args)
+    if cmd == "firewall":
+        fa = args.firewall_action
+        if fa == "list":
+            return cmd_firewall_list(runner, args)
+        if fa == "open":
+            return cmd_firewall_open(runner, args)
+        if fa == "close":
+            return cmd_firewall_close(runner, args)
+    if cmd == "traffic":
+        return cmd_traffic(runner, args)
+    if cmd == "client":
+        ca = args.client_action
+        if ca == "detect":
+            return cmd_client_detect(runner, args)
+        if ca == "install":
+            return cmd_client_install(runner, args)
+        if ca == "export-profile":
+            return cmd_client_export_profile(runner, args)
+        if ca == "update-ip":
+            return cmd_client_update_ip(runner, args)
     raise GcpVpsError(f"未知子命令: {cmd}")
 
 

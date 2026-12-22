@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
+import tempfile
 import unittest
 
 SCRIPT_DIR = (
@@ -14,7 +15,9 @@ SCRIPT_DIR = (
 )
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import client_tools  # noqa: E402
 import gcpvps  # noqa: E402
+import vps_ops  # noqa: E402
 
 
 class FakeGcloud:
@@ -344,6 +347,147 @@ class TestMockedWorkflows(unittest.TestCase):
         with self.assertRaises(gcpvps.GcpVpsError) as ctx:
             gcpvps.dispatch(list_args, runner)
         self.assertIn("enable-api", str(ctx.exception))
+
+
+class TestPostProvisionAndTraffic(unittest.TestCase):
+    def test_bootstrap_preset_basic_and_hardening(self) -> None:
+        script = vps_ops.build_bootstrap_script(
+            enable_bbr=True,
+            swap_mb=1024,
+            install_vnstat=True,
+            unattended_upgrades=True,
+            install_fail2ban=True,
+            harden_ssh=True,
+        )
+        self.assertIn("tcp_congestion_control=bbr", script)
+        self.assertIn("fallocate -l 1024M /swapfile", script)
+        self.assertIn("vnstat", script)
+        self.assertIn("fail2ban", script)
+        self.assertIn("sshd -t", script)
+
+    def test_bootstrap_requires_at_least_one_module(self) -> None:
+        runner = gcpvps.GcloudRunner(project="p1", exec_func=FakeGcloud(), gcloud_bin="gcloud")
+        args = gcpvps.build_parser().parse_args(["bootstrap", "vps-tw", "--zone", "asia-east1-b", "--dry-run"])
+        with self.assertRaises(gcpvps.GcpVpsError):
+            gcpvps.dispatch(args, runner)
+
+    def test_firewall_validation_and_dry_run(self) -> None:
+        self.assertEqual(
+            vps_ops.validate_ports_spec("tcp:443, udp:443", gcpvps.GcpVpsError),
+            "tcp:443,udp:443",
+        )
+        with self.assertRaises(gcpvps.GcpVpsError):
+            vps_ops.validate_ports_spec("icmp:all", gcpvps.GcpVpsError)
+
+        runner = gcpvps.GcloudRunner(project="p1", exec_func=FakeGcloud(), gcloud_bin="gcloud")
+        args = gcpvps.build_parser().parse_args(
+            [
+                "firewall",
+                "open",
+                "--name",
+                "allow-vps-https",
+                "--ports",
+                "tcp:443,udp:443",
+                "--tag",
+                "vps-edge",
+                "--instance",
+                "vps-tw",
+                "--zone",
+                "asia-east1-b",
+                "--dry-run",
+            ]
+        )
+        res = gcpvps.dispatch(args, runner)
+        self.assertEqual(len(res["commands"]), 2)
+        self.assertIn("--rules=tcp:443,udp:443", res["commands"][0])
+        self.assertIn("add-tags", res["commands"][1])
+
+    def test_traffic_monitoring_aggregation_and_thresholds(self) -> None:
+        gib = 1024 ** 3
+        sent = [
+            {
+                "resource": {"labels": {"instance_id": "111", "zone": "asia-east1-b"}},
+                "metric": {"labels": {"instance_name": "vps-tw"}},
+                "points": [{"value": {"int64Value": str(150 * gib)}}],
+            }
+        ]
+        recv = [
+            {
+                "resource": {"labels": {"instance_id": "111", "zone": "asia-east1-b"}},
+                "metric": {"labels": {"instance_name": "vps-tw"}},
+                "points": [{"value": {"int64Value": str(25 * gib)}}],
+            }
+        ]
+        summary = vps_ops.summarize_monitoring_timeseries(sent, recv)
+        self.assertAlmostEqual(summary["total_egress_gib"], 150.0, places=2)
+        self.assertAlmostEqual(summary["total_ingress_gib"], 25.0, places=2)
+        self.assertAlmostEqual(summary["free_quota_used_pct"], 75.0, places=1)
+        self.assertEqual(summary["status"], "WARN")
+
+    def test_parse_vnstat_oneline(self) -> None:
+        gib = 1024 ** 3
+        line = f"1;ens4;2026-12-22;{2*gib};{5*gib};{7*gib};100;2026-12;{20*gib};{40*gib};{60*gib};200;{30*gib};{50*gib};{80*gib}"
+        parsed = vps_ops.parse_vnstat_oneline(line)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["interface"], "ens4")
+        self.assertAlmostEqual(parsed["month"]["tx_gib"], 40.0, places=2)
+
+
+class TestClientTools(unittest.TestCase):
+    def test_detect_existing_running_client_blocks_download_prompt(self) -> None:
+        res = client_tools.detect_local_clients(
+            running_procs={"clash-verge.exe"},
+            check_system_proxy=False,
+        )
+        self.assertTrue(res["has_existing_client"])
+        self.assertFalse(res["should_prompt_download"])
+        self.assertTrue(any(d["id"] == "clash-verge-rev" and d["running"] for d in res["detected"]))
+
+    def test_detect_active_local_proxy_blocks_duplicate_download(self) -> None:
+        res = client_tools.detect_local_clients(
+            running_procs=set(),
+            active_local_proxy="127.0.0.1:7890",
+        )
+        self.assertTrue(res["has_existing_client"])
+        self.assertFalse(res["should_prompt_download"])
+        self.assertEqual(res["active_local_proxy"], "127.0.0.1:7890")
+
+    def test_export_profile_and_update_ip_preserves_other_nodes(self) -> None:
+        yaml_text = client_tools.generate_clash_profile_template(
+            proxy_name="vps-tw",
+            server="1.2.3.4",
+            port=1080,
+            proxy_type="socks5",
+        )
+        combined = yaml_text.replace(
+            "proxy-groups:",
+            '  - name: "other-node"\n    type: socks5\n    server: 9.9.9.9\n    port: 1080\n\nproxy-groups:',
+        )
+        updated, count = client_tools.update_yaml_server_ip(
+            combined, "35.194.88.99", proxy_name="vps-tw"
+        )
+        self.assertEqual(count, 1)
+        self.assertIn("server: 35.194.88.99", updated)
+        self.assertIn("server: 9.9.9.9", updated)
+
+    def test_cli_update_ip_creates_backup_and_updates_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prof = pathlib.Path(td) / "vps.yaml"
+            prof.write_text(
+                client_tools.generate_clash_profile_template(
+                    proxy_name="vps-tw", server="1.1.1.1", port=1080
+                ),
+                encoding="utf-8",
+            )
+            runner = gcpvps.GcloudRunner(project="p1", exec_func=FakeGcloud(), gcloud_bin="gcloud")
+            args = gcpvps.build_parser().parse_args(
+                ["client", "update-ip", "--profile", str(prof), "--server", "35.220.1.2"]
+            )
+            res = gcpvps.dispatch(args, runner)
+            self.assertEqual(res["updated_entries"], 1)
+            self.assertTrue(pathlib.Path(res["backup"]).is_file())
+            self.assertIn("server: 35.220.1.2", prof.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,65 @@
+# 建机后初始化、流量监控与开源客户端对接指南
+
+## 1. 建机后可选初始化模块（`bootstrap`）
+
+针对 `e2-micro`（1 GiB 内存 + Standard 公网路由）的真实痛点，本 Skill 提供可按需组合的幂等初始化模块（全部支持 `--dry-run` 先审阅完整脚本）：
+
+| 模块参数 | 作用 | 推荐度 |
+| --- | --- | --- |
+| `--swap 1024` | 创建 1 GiB Swap 文件并设 `vm.swappiness=20`，防止 1G 内存更新软件或编译时 OOM 死机 | 强烈推荐（`e2-micro` 必备） |
+| `--bbr` | 开启 Linux 内核 TCP BBR + `fq` 队列调度，明显改善跨海公网路由吞吐与丢包恢复 | 强烈推荐 |
+| `--vnstat` | 安装轻量级网卡流量守护进程 `vnstat`，按日/按月持久化记录出入站字节数 | 强烈推荐（配合 `traffic --via-ssh`） |
+| `--unattended-upgrades` | 开启 Debian/Ubuntu 自动安全补丁更新 | 推荐 |
+| `--fail2ban` | 防公网 SSH 暴力扫描封禁 | 按需可选 |
+| `--harden-ssh` | 禁用 SSH 密码登录，仅允许密钥登录（写入前自动 `sshd -t` 校验） | 按需可选 |
+
+快捷预设 `--preset basic` 等价于 `--bbr --swap 1024 --vnstat --unattended-upgrades`。
+
+## 2. 查看已用流量（盯紧 200 GiB Standard 免费红线）
+
+支持两种互补通道：
+
+1. **云端 Cloud Monitoring API（默认）**：
+   ```bash
+   python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic
+   # 指定单台实例或最近 7 天：
+   python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic --instance vps-tw --days 7
+   ```
+   - 直接用 `gcloud auth print-access-token` 查询 `compute.googleapis.com/instance/network/sent_bytes_count` 与 `received_bytes_count`，按本月 1 号至今汇总并计算占 200 GiB 的百分比（`<70% OK` / `70%-90% WARN` / `>=90% CRITICAL`）。
+   - 注意：Monitoring 统计的是 VM 网卡层发送字节数（近似互联网出站，含少量内网/管理流量）；最终计费以 Google Cloud Console → Billing Reports 为准。
+2. **机内 `vnstat` / `/proc/net/dev`（`--via-ssh` 兜底）**：
+   ```bash
+   python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic --via-ssh --instance vps-tw
+   ```
+   - 适合刚建机、未开启 Monitoring API，或想核对机内真实网卡计数时使用。
+
+## 3. 开源客户端接入规范（先检后装 + 临时 IP 自动同步）
+
+### 3.1 强制“先检测、再决定是否提示下载”
+在引导用户下载 Clash Verge Rev 等开源客户端前，Agent **必须先执行**：
+```bash
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
+```
+- 会自动扫描本机是否已安装或正在运行以下常见开源客户端：
+  - Clash/Mihomo 生态：**Clash Verge Rev**、Clash Party / Mihomo Party、FlClash、Clash Nyanpasu、Mihomo CLI
+  - sing-box / v2ray 生态：**v2rayN**、Hiddify、NekoRay / NekoBox、sing-box CLI
+- **如果本机已存在同类客户端**：直接复用现有软件，不重复下载。
+- **如果本机没有任何客户端**：先向用户展示官方开源地址与安装命令预览（`client install --dry-run`），征得用户明确同意后再执行 `client install --yes`（Windows 走 `winget install --exact --id ClashVergeRev.ClashVergeRev`，macOS 走 `brew install --cask clash-verge-rev`）。
+
+### 3.2 解决“临时 IP + 定时开关机”每天换 IP 的痛点
+因为保留静态外部 IPv4 关机闲置会收 `0.01 USD/小时`（约 `7.30 USD/月`），本 Skill 强烈推荐使用**临时外部 IP**。每天开机后 IP 变化时，只需：
+1. 首次生成独立 Clash/Mihomo YAML 模板（不改动系统全局代理，不覆盖用户现有配置）：
+   ```bash
+   python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client export-profile \
+     --instance vps-tw \
+     --type socks5 \
+     --port 1080 \
+     --output ~/gcp-vps-tw.yaml
+   ```
+   *(按你在 VPS 上自建的服务类型调整 `--type` 与 `--port`，并在本地安全填入你自己的认证凭据后导入客户端。)*
+2. 每次开机换新 IP 后，一键把最新临时 IP 写回该本地配置文件（写前自动备份 `.bak`）：
+   ```bash
+   python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client update-ip \
+     --profile ~/gcp-vps-tw.yaml \
+     --instance vps-tw
+   ```

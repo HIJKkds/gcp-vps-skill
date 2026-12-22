@@ -15,7 +15,8 @@ Use the bundled zero-dependency Python 3.10+ controller `.agents/skills/gcp-vps-
 3. **Always dry-run destructive or billable changes first when unsure**: Pass `--dry-run` to preview the exact `gcloud` commands and estimated monthly cost before executing `create`, `delete`, `switch-region`, or `schedule`.
 4. **Never claim GCP Billing Budgets auto-stop VMs**: Standard GCP Billing Budgets only send notifications (email/Pub/Sub) and do **not** stop VMs automatically. Always explain this boundary when discussing budgets.
 5. **Instance Schedule IAM prerequisite**: Native Compute Engine Instance Schedules require the Compute Engine Service Agent (`service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com`) to hold `roles/compute.instanceAdmin.v1` (or `compute.instances.start`/`stop`). Without it, policies attach cleanly but silently fail to power VMs on/off. Check and offer `schedule grant-iam`.
-6. **Never touch credentials or global OS settings**: Do not export or commit service-account JSON keys, and do not modify unrelated GCP projects or production VMs (all VMs created by this skill are tagged `managed-by=gcp-vps-skill`).
+6. **Never touch credentials or global OS settings**: Do not export or commit service-account JSON keys, do not modify unrelated GCP projects or production VMs (all VMs created by this skill are tagged `managed-by=gcp-vps-skill`), and never alter the user's global OS proxy settings.
+7. **Always detect existing local clients before prompting a download**: Before recommending or installing Clash Verge Rev (or any similar open-source client), ALWAYS run `client detect` first. If the user already has a compatible client installed or running (e.g., Clash Verge Rev, Mihomo Party, FlClash, v2rayN, Hiddify, NekoRay, sing-box), tell them and reuse it rather than downloading a duplicate. Only run `client install --yes` after explicit user confirmation.
 
 ## Standard Agent Workflow
 
@@ -98,7 +99,48 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule attach \
   --instance vps-tw
 ```
 
-### 6. Cost-Leak Audit
+### 6. Post-Provisioning Setup, Firewall & Ongoing Maintenance
+After a VM is created, ask the user which optional modules they want, preview with `--dry-run`, and execute via `gcloud compute ssh`:
+```bash
+# Modular initialization (--preset basic = BBR + 1024MB Swap + vnstat + unattended-upgrades)
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --preset basic --dry-run
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --bbr --swap 1024 --vnstat --fail2ban --harden-ssh
+
+# Tag-scoped VPC firewall rules (minimum privilege)
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall list
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall open \
+  --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge --instance vps-tw --dry-run
+
+# Routine health check (or add --upgrade for apt upgrade)
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py maintain vps-tw
+```
+
+### 7. Traffic & Egress Monitoring (200 GiB Free Quota Guard)
+```bash
+# Month-to-date egress across the project via Cloud Monitoring API
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic
+
+# Fallback / on-box check via vnstat or /proc/net/dev over SSH
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic --via-ssh --instance vps-tw
+```
+
+### 8. Local Open-Source Client Integration (Detect First, Then Sync Ephemeral IP)
+```bash
+# STEP 1 (MANDATORY before suggesting downloads): detect existing local clients
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
+
+# STEP 2 (ONLY if no client detected and user agrees): preview / install Clash Verge Rev
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client install --client clash-verge-rev --dry-run
+# python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client install --client clash-verge-rev --yes
+
+# STEP 3: export a standalone Clash/Mihomo YAML profile template & refresh ephemeral IP after reboot
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client export-profile \
+  --instance vps-tw --type socks5 --port 1080 --output ~/gcp-vps-tw.yaml
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client update-ip \
+  --profile ~/gcp-vps-tw.yaml --instance vps-tw
+```
+
+### 9. Cost-Leak Audit
 Run periodically or whenever the user suspects unexpected spend:
 ```bash
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py audit
@@ -115,3 +157,4 @@ Checks for:
 
 - Read [references/cost-and-regions.md](references/cost-and-regions.md) for full Google One AI credit tiers, region codes, Always Free rules, and itemized GCP pricing.
 - Read [references/guardrails-and-budget.md](references/guardrails-and-budget.md) for Billing Budget setup, Pub/Sub + Cloud Run Function hard-cap concepts, 200 GiB egress accounting, and Instance Schedule IAM troubleshooting.
+- Read [references/maintenance-and-clients.md](references/maintenance-and-clients.md) for post-provisioning bootstrap options, dual-source traffic monitoring, local client detection rules, and ephemeral IP syncing.
