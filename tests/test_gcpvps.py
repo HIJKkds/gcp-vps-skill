@@ -297,9 +297,10 @@ class TestMockedWorkflows(unittest.TestCase):
     def test_doctor_reports_missing_gcloud_cleanly(self) -> None:
         runner = gcpvps.GcloudRunner(gcloud_bin="")
         args = gcpvps.build_parser().parse_args(["doctor"])
-        res = gcpvps.dispatch(args, runner)
+        res = gcpvps.cmd_doctor(runner, args, network_checker=lambda: (True, "ok"))
         self.assertFalse(res["ok"])
-        self.assertEqual(res["checks"][0]["status"], "FAIL")
+        by_name = {c["name"]: c["status"] for c in res["checks"]}
+        self.assertEqual(by_name["gcloud_cli"], "FAIL")
 
     def test_global_flags_work_before_and_after_subcommand(self) -> None:
         parser = gcpvps.build_parser()
@@ -521,6 +522,86 @@ class TestClientTools(unittest.TestCase):
             insecure=True,
         )
         self.assertIn("skip-cert-verify: true", hy2_yaml)
+
+
+class TestPreflightAndErrors(unittest.TestCase):
+    def test_preflight_flags_zero_quota_and_missing_schedule_iam(self) -> None:
+        fake = FakeGcloud(
+            {
+                ("auth", "list", "--filter=status:ACTIVE", "--format=json"): gcpvps.CommandResult(
+                    0, json.dumps([{"account": "u@example.com"}]), "", []
+                ),
+                ("billing", "projects", "describe", "p1", "--format=json"): gcpvps.CommandResult(
+                    0, json.dumps({"billingEnabled": True, "billingAccountName": "billingAccounts/AAA"}), "", []
+                ),
+                ("services", "list", "--enabled", "--filter=config.name:compute.googleapis.com", "--format=json"): gcpvps.CommandResult(
+                    0, json.dumps([{"config": {"name": "compute.googleapis.com"}}]), "", []
+                ),
+                ("compute", "regions", "describe", "asia-northeast1", "--format=json"): gcpvps.CommandResult(
+                    0,
+                    json.dumps(
+                        {
+                            "quotas": [
+                                {"metric": "CPUS", "limit": 8.0, "usage": 0.0},
+                                {"metric": "IN_USE_ADDRESSES", "limit": 0.0, "usage": 0.0},
+                            ]
+                        }
+                    ),
+                    "",
+                    [],
+                ),
+                ("projects", "describe", "p1", "--format=json"): gcpvps.CommandResult(
+                    0, json.dumps({"projectId": "p1", "projectNumber": "777"}), "", []
+                ),
+                ("projects", "get-iam-policy", "p1", "--format=json"): gcpvps.CommandResult(
+                    0, json.dumps({"bindings": []}), "", []
+                ),
+            }
+        )
+        runner = gcpvps.GcloudRunner(project="p1", exec_func=fake, gcloud_bin="gcloud")
+        args = gcpvps.build_parser().parse_args(
+            ["preflight", "--region", "asia-northeast1", "--for-schedule"]
+        )
+        res = gcpvps.cmd_preflight(runner, args, network_checker=lambda: (True, "ok"))
+        self.assertFalse(res["ok"])
+        by_name = {c["name"]: c["status"] for c in res["checks"]}
+        self.assertEqual(by_name["region_quota(asia-northeast1)"], "FAIL")
+        self.assertEqual(by_name["schedule_service_agent_iam"], "FAIL")
+
+    def test_audit_flags_missing_schedule_iam_as_high(self) -> None:
+        instances = [
+            {
+                "name": "vps-jp",
+                "zone": ".../asia-northeast1-b",
+                "status": "RUNNING",
+                "machineType": ".../e2-micro",
+                "networkInterfaces": [{"accessConfigs": [{"networkTier": "STANDARD"}]}],
+                "resourcePolicies": [".../daily-sleep"],
+                "labels": {"managed-by": "gcp-vps-skill"},
+            }
+        ]
+        report = gcpvps.analyze_audit(instances, [], [], schedule_iam_granted=False)
+        codes = {f["code"]: f["severity"] for f in report["findings"]}
+        self.assertEqual(codes.get("SCHEDULE_IAM_MISSING"), "HIGH")
+
+    def test_friendly_error_translations(self) -> None:
+        fake = FakeGcloud(
+            {
+                ("compute", "instances", "create"): gcpvps.CommandResult(
+                    1, "", "ERROR: QUOTA_EXCEEDED for IN_USE_ADDRESSES", []
+                ),
+                ("compute", "ssh"): gcpvps.CommandResult(
+                    1, "", "FATAL ERROR: Remote side unexpectedly closed network connection", []
+                ),
+            }
+        )
+        runner = gcpvps.GcloudRunner(project="p1", exec_func=fake, gcloud_bin="gcloud")
+        with self.assertRaises(gcpvps.GcpVpsError) as c1:
+            runner.run(["compute", "instances", "create"])
+        self.assertIn("配额不足", str(c1.exception))
+        with self.assertRaises(gcpvps.GcpVpsError) as c2:
+            runner.run(["compute", "ssh"])
+        self.assertIn("10–15 秒", str(c2.exception))
 
     def test_cli_update_ip_creates_backup_and_updates_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

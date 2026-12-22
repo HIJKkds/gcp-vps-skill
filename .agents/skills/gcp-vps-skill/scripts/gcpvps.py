@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from typing import Any, Callable, Sequence
@@ -263,12 +264,32 @@ class GcloudRunner:
             )
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
-            if "compute.googleapis.com" in detail and (
-                "not enabled" in detail.lower() or "has not been used" in detail.lower()
+            low = detail.lower()
+            if "compute.googleapis.com" in low and (
+                "not enabled" in low or "has not been used" in low
             ):
                 raise GcpVpsError(
                     "当前项目尚未启用 Compute Engine API（compute.googleapis.com）。\n"
                     "请先运行 `python gcpvps.py enable-api`（或在控制台启用 Compute Engine API）后再重试。"
+                )
+            if "quota_exceeded" in low or ("quota" in low and "exceeded" in low):
+                raise GcpVpsError(
+                    "目标区域配额不足（常见于新账号或未完成结算验证导致区域 IPv4 / CPU 配额为 0）。\n"
+                    "请运行 `python gcpvps.py preflight --region <区域>` 查看具体配额，或更换其他区域 / 检查控制台结算状态。\n"
+                    f"原始报错：{detail[:350]}"
+                )
+            if "billing" in low and ("not enabled" in low or "must be enabled" in low or "disabled" in low):
+                raise GcpVpsError(
+                    "当前项目未启用结算账号，无法创建或启用 Compute Engine 资源。\n"
+                    "请先在 Google Cloud Console -> Billing 为项目绑定已领取 Google One 赠金的结算账号。"
+                )
+            if "remote side unexpectedly closed network connection" in low or (
+                "ssh" in low and "connection refused" in low
+            ):
+                raise GcpVpsError(
+                    "SSH 连接被远端拒绝或意外中断。\n"
+                    "如果是刚刚新建/刚开机的实例，请等待 10–15 秒待系统 `sshd` 完成首次初始化后重试；"
+                    "同时确认当前网络可访问外网且默认 SSH（TCP 22）未被拦截。"
                 )
             raise GcpVpsError(
                 f"gcloud 命令执行失败 (exit {result.returncode}): {' '.join(argv)}\n{detail}"
@@ -500,11 +521,23 @@ def analyze_audit(
     instances: list[dict[str, Any]],
     disks: list[dict[str, Any]],
     addresses: list[dict[str, Any]],
+    *,
+    schedule_iam_granted: bool | None = None,
 ) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     norm_instances = [normalize_instance(i) for i in instances]
 
     running_instances = [i for i in norm_instances if i["status"] == "RUNNING"]
+    any_scheduled = any(bool(i["schedules"]) for i in norm_instances)
+    if any_scheduled and schedule_iam_granted is False:
+        findings.append(
+            {
+                "severity": "HIGH",
+                "code": "SCHEDULE_IAM_MISSING",
+                "resource": "compute-service-agent",
+                "message": "已有实例挂载了定时开关机策略，但 Compute Engine Service Agent 尚未授予 `roles/compute.instanceAdmin.v1`，到点时会静默失效！请运行 `python gcpvps.py schedule grant-iam`。",
+            }
+        )
     for inst in norm_instances:
         if inst["network_tier"] == "PREMIUM":
             findings.append(
@@ -627,16 +660,134 @@ def resolve_instance_zone(runner: GcloudRunner, name: str, zone: str | None) -> 
     return matches[0]["zone"]
 
 
-def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]:
+def check_google_api_reachability(
+    host: str = "oauth2.googleapis.com",
+    port: int = 443,
+    timeout: float = 4.0,
+) -> tuple[bool, str]:
+    """Quick check whether the current environment can reach Google Cloud endpoints."""
+    # If an explicit proxy is configured, test reachability to the proxy host/port first
+    for env_key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            return True, f"已配置终端代理 {env_key}={raw}"
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"可直连 {host}:{port}"
+    except OSError as exc:
+        local_proxy = client_tools._detect_active_local_proxy()
+        if local_proxy:
+            return True, f"系统代理已开启 ({local_proxy})，注意终端子进程可能需要代理/TUN 支持"
+        return False, f"无法连接 {host}:{port} ({exc})"
+
+
+def check_service_agent_iam(runner: GcloudRunner, project: str) -> dict[str, Any]:
+    """Check whether Compute Engine Service Agent has instanceAdmin.v1 (or equivalent)."""
+    proj_info = runner.run_json(["projects", "describe", project], include_project=False, check=False)
+    if not isinstance(proj_info, dict) or not proj_info.get("projectNumber"):
+        return {"status": "WARN", "granted": None, "detail": "无法获取 projectNumber，跳过 Service Agent IAM 检查"}
+    project_number = str(proj_info["projectNumber"])
+    member = f"serviceAccount:service-{project_number}@compute-system.iam.gserviceaccount.com"
+    policy = runner.run_json(["projects", "get-iam-policy", project], include_project=False, check=False)
+    if not isinstance(policy, dict):
+        return {
+            "status": "WARN",
+            "granted": None,
+            "member": member,
+            "detail": "无权读取项目 IAM 策略（可能缺少 resourcemanager.projects.getIamPolicy 权限）",
+        }
+    accepted_roles = {
+        "roles/compute.instanceAdmin.v1",
+        "roles/compute.instanceAdmin",
+        "roles/compute.admin",
+        "roles/editor",
+        "roles/owner",
+    }
+    granted_roles: list[str] = []
+    for binding in policy.get("bindings") or []:
+        role = binding.get("role", "")
+        members = binding.get("members") or []
+        if member in members and (role in accepted_roles or "instance" in role.lower()):
+            granted_roles.append(role)
+    if granted_roles:
+        return {
+            "status": "OK",
+            "granted": True,
+            "member": member,
+            "roles": granted_roles,
+            "detail": f"{member} 已具备 {', '.join(granted_roles)}",
+        }
+    return {
+        "status": "WARN",
+        "granted": False,
+        "member": member,
+        "roles": [],
+        "detail": f"{member} 尚未授予 roles/compute.instanceAdmin.v1（挂定时开关机后会静默失效）",
+        "fix": "python gcpvps.py schedule grant-iam",
+    }
+
+
+def check_region_quotas(runner: GcloudRunner, region: str) -> dict[str, Any]:
+    """Check CPUS and IN_USE_ADDRESSES remaining quota in target region before provisioning."""
+    info = runner.run_json(["compute", "regions", "describe", region], check=False)
+    if not isinstance(info, dict):
+        return {
+            "status": "WARN",
+            "region": region,
+            "detail": f"无法查询区域 `{region}` 配额（请确认地区名拼写正确且 Compute Engine API 已启用）",
+        }
+    quotas = {q.get("metric"): q for q in (info.get("quotas") or [])}
+    issues: list[str] = []
+    summary_parts: list[str] = []
+    for metric in ("CPUS", "IN_USE_ADDRESSES"):
+        q = quotas.get(metric)
+        if not q:
+            continue
+        limit = float(q.get("limit", 0))
+        usage = float(q.get("usage", 0))
+        remaining = limit - usage
+        summary_parts.append(f"{metric} 剩余 {remaining:.0f}/{limit:.0f}")
+        if remaining < 1.0:
+            issues.append(f"{metric} 可用余量不足（剩余 {remaining:.0f}/{limit:.0f}）")
+    if issues:
+        return {
+            "status": "FAIL",
+            "region": region,
+            "detail": f"区域 `{region}` 配额不足：{'; '.join(issues)}",
+            "fix": "新账号/未完成结算验证可能出现区域 IPv4 或 CPU 配额为 0；请先核实结算状态、换其他区域或到 IAM & Admin -> Quotas 申请提额",
+        }
+    return {
+        "status": "OK",
+        "region": region,
+        "detail": f"区域 `{region}` 配额充足（{', '.join(summary_parts) or '已校验'}）",
+    }
+
+
+def cmd_doctor(
+    runner: GcloudRunner,
+    _args: argparse.Namespace,
+    *,
+    network_checker: Callable[[], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
+    net_ok, net_detail = (network_checker or check_google_api_reachability)()
+    checks.append(
+        {
+            "name": "google_network",
+            "status": "OK" if net_ok else "FAIL",
+            "detail": net_detail,
+            "fix": None if net_ok else "当前网络无法访问 Google API，请先开启可用的本地代理/TUN 模式再继续",
+        }
+    )
+
     binary = runner.find_binary()
     if not binary:
         checks.append(
             {
                 "name": "gcloud_cli",
                 "status": "FAIL",
-                "detail": "未在 PATH 中找到 gcloud CLI",
-                "fix": "Windows: winget install --id Google.CloudSDK --exact | macOS: brew install --cask google-cloud-sdk",
+                "detail": "未在 PATH 或默认目录找到 gcloud CLI",
+                "fix": "Windows: winget install --id Google.CloudSDK --exact (会弹 UAC 授权，约需 3–6 分钟) | macOS: brew install --cask google-cloud-sdk",
             }
         )
         return {"ok": False, "checks": checks}
@@ -657,7 +808,7 @@ def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any
                 "name": "gcloud_auth",
                 "status": "FAIL",
                 "detail": "未检测到已登录的 gcloud 账号",
-                "fix": "gcloud auth login",
+                "fix": "运行 `gcloud auth login`（注意登录开通了 Google One AI 赠金的那个 Google 账号）",
             }
         )
 
@@ -677,7 +828,7 @@ def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any
                 "name": "active_project",
                 "status": "FAIL",
                 "detail": "未设置默认 GCP 项目",
-                "fix": "先运行 `python gcpvps.py projects` 查看项目，再运行 `python gcpvps.py set-project <PROJECT_ID>`",
+                "fix": "先运行 `python gcpvps.py projects --with-billing` 查看哪个项目绑了结算，再运行 `python gcpvps.py set-project <PROJECT_ID>`",
             }
         )
         return {"ok": False, "checks": checks}
@@ -695,8 +846,10 @@ def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any
                 "status": "OK" if enabled else "FAIL",
                 "detail": billing.get("billingAccountName", "未绑定结算账号")
                 if enabled
-                else "当前项目未启用结算",
-                "fix": None if enabled else "在 Google Cloud Console -> Billing 为项目绑定含赠金的结算账号",
+                else "当前项目未启用结算（无法开通 Compute Engine 或抵扣 Google One 赠金）",
+                "fix": None
+                if enabled
+                else f"打开 https://console.cloud.google.com/billing/linkedaccount?project={project} 绑定已领取赠金的结算账号（或换用其他已绑结算的项目）",
             }
         )
     else:
@@ -721,13 +874,84 @@ def cmd_doctor(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any
             {
                 "name": "compute_api",
                 "status": "FAIL",
-                "detail": "Compute Engine API 未启用",
-                "fix": "运行 `python gcpvps.py enable-api`（或 `gcloud services enable compute.googleapis.com`）",
+                "detail": "Compute Engine API 未启用（建机和查实例前必须启用）",
+                "fix": "运行 `python gcpvps.py enable-api`（首次启用约需 30–60 秒）",
             }
         )
 
     ok = all(c["status"] != "FAIL" for c in checks)
     return {"ok": ok, "project": project, "checks": checks}
+
+
+def cmd_preflight(
+    runner: GcloudRunner,
+    args: argparse.Namespace,
+    *,
+    network_checker: Callable[[], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Comprehensive eligibility & prerequisite check before provisioning or scheduling."""
+    base = cmd_doctor(runner, args, network_checker=network_checker)
+    checks: list[dict[str, Any]] = list(base["checks"])
+    project = base.get("project")
+
+    compute_ok = any(c["name"] == "compute_api" and c["status"] == "OK" for c in checks)
+    if args.region:
+        if compute_ok:
+            q_res = check_region_quotas(runner, args.region)
+            checks.append(
+                {
+                    "name": f"region_quota({args.region})",
+                    "status": q_res["status"],
+                    "detail": q_res["detail"],
+                    "fix": q_res.get("fix"),
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": f"region_quota({args.region})",
+                    "status": "WARN",
+                    "detail": "Compute Engine API 尚未启用，暂无法查询区域配额",
+                    "fix": "先启用 API 后再检查区域配额",
+                }
+            )
+
+    if project and (args.for_schedule or compute_ok):
+        iam_res = check_service_agent_iam(runner, project)
+        status = iam_res["status"]
+        if args.for_schedule and iam_res.get("granted") is False:
+            status = "FAIL"
+        checks.append(
+            {
+                "name": "schedule_service_agent_iam",
+                "status": status,
+                "detail": iam_res["detail"],
+                "fix": iam_res.get("fix"),
+            }
+        )
+
+    client_info = client_tools.detect_local_clients()
+    checks.append(
+        {
+            "name": "local_client_status",
+            "status": "OK" if client_info["has_existing_client"] else "WARN",
+            "detail": client_info["advice"],
+        }
+    )
+
+    blockers = [c for c in checks if c["status"] == "FAIL"]
+    return {
+        "ok": len(blockers) == 0,
+        "ready_to_provision": len(blockers) == 0,
+        "project": project,
+        "region": args.region,
+        "checks": checks,
+        "blockers_count": len(blockers),
+        "user_reminders": [
+            "确认已在同一 Google 账号下领取 Google One AI 赠金并绑定到当前项目的结算账号（AI Pro 10 刀/月，Ultra 40/100 刀/月）。",
+            "确认已清楚 GCP 预算提醒默认只发邮件、不会自动停机；Standard Tier 每月 200 GiB 出站为全账号跨区共享。",
+        ],
+    }
 
 
 def cmd_projects(runner: GcloudRunner, args: argparse.Namespace) -> dict[str, Any]:
@@ -1226,7 +1450,20 @@ def cmd_audit(runner: GcloudRunner, _args: argparse.Namespace) -> dict[str, Any]
     instances = runner.run_json(["compute", "instances", "list"]) or []
     disks = runner.run_json(["compute", "disks", "list"]) or []
     addresses = runner.run_json(["compute", "addresses", "list"]) or []
-    return analyze_audit(instances, disks, addresses)
+    schedule_iam_granted: bool | None = None
+    if any(i.get("resourcePolicies") for i in instances):
+        try:
+            proj = _resolve_active_project(runner)
+            iam_res = check_service_agent_iam(runner, proj)
+            schedule_iam_granted = iam_res.get("granted")
+        except GcpVpsError:
+            schedule_iam_granted = None
+    return analyze_audit(
+        instances,
+        disks,
+        addresses,
+        schedule_iam_granted=schedule_iam_granted,
+    )
 
 
 def _resolve_active_project(runner: GcloudRunner) -> str:
@@ -1712,12 +1949,15 @@ def cmd_client_update_ip(runner: GcloudRunner, args: argparse.Namespace) -> dict
 
 
 def print_human(command: str, data: dict[str, Any]) -> None:
-    if command == "doctor":
-        print(f"Doctor 状态: {'PASS' if data['ok'] else 'NEEDS_ACTION'}")
+    if command in {"doctor", "preflight"}:
+        label = "Preflight 资格检查" if command == "preflight" else "Doctor 状态"
+        print(f"{label}: {'PASS' if data['ok'] else 'NEEDS_ACTION'}")
         for c in data["checks"]:
             print(f"  [{c['status']}] {c['name']}: {c['detail']}")
             if c.get("fix"):
-                print(f"        -> 修复建议: {c['fix']}")
+                print(f"        -> 处理建议: {c['fix']}")
+        for r in data.get("user_reminders") or []:
+            print(f"  [提示] {r}")
         return
 
     if command == "projects":
@@ -1853,7 +2093,18 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "doctor",
         parents=[common],
-        help="Check gcloud CLI, login, project, billing, and Compute API",
+        help="Check network, gcloud CLI, login, project, billing, and Compute API",
+    )
+    p_pre = subparsers.add_parser(
+        "preflight",
+        parents=[common],
+        help="Full pre-flight eligibility check (network, billing, regional quota, schedule IAM, local client)",
+    )
+    p_pre.add_argument("--region", help="Also verify CPUS & IN_USE_ADDRESSES quota in this target region")
+    p_pre.add_argument(
+        "--for-schedule",
+        action="store_true",
+        help="Require Compute Engine Service Agent IAM binding (fail if missing)",
     )
     p_proj = subparsers.add_parser(
         "projects",
@@ -2148,6 +2399,8 @@ def dispatch(args: argparse.Namespace, runner: GcloudRunner) -> dict[str, Any]:
     cmd = args.command
     if cmd == "doctor":
         return cmd_doctor(runner, args)
+    if cmd == "preflight":
+        return cmd_preflight(runner, args)
     if cmd == "projects":
         return cmd_projects(runner, args)
     if cmd == "set-project":

@@ -8,6 +8,17 @@ description: >-
 
 Use the bundled zero-dependency Python 3.10+ controller `.agents/skills/gcp-vps-skill/scripts/gcpvps.py` (wrapping the official `gcloud` CLI) to manage Google Cloud Compute Engine personal VPS instances safely within monthly Google Cloud credit allowances.
 
+## Pre-Flight Eligibility Gates (Check Before Every Choke Point)
+
+Before executing any step that may stall, fail, or incur charges, **verify eligibility first and clearly inform the user if a prerequisite is missing**:
+
+1. **Google One Credit & Billing Eligibility**: Before provisioning, confirm with the user that they have claimed their Google One AI Pro ($10/mo) or AI Ultra ($40/$100/mo) developer credits on the **same Google account** and linked them to a GCP project (`projects --with-billing`). If `billingEnabled` is `false`, STOP and direct the user to the Billing console link rather than running `enable-api` or `create`.
+2. **Network & `gcloud` CLI Eligibility**: Run `preflight --region <target>` (or `doctor`) first. It checks Google API reachability (`oauth2.googleapis.com:443`) within 4s so the user isn't left hanging without a proxy/VPN. If `gcloud` is missing and the user asks to install it via `winget`, warn upfront that Windows will show a UAC prompt and installation takes ~3–6 minutes.
+3. **Compute Engine API & Regional Quota Eligibility**: `preflight --region <target>` verifies both `compute.googleapis.com` and remaining regional `CPUS` / `IN_USE_ADDRESSES` quotas. If a new account has `0` regional IPv4 or CPU quota, report it upfront and suggest another region or checking Billing verification instead of hitting `QUOTA_EXCEEDED`.
+4. **Instance Schedule IAM Eligibility**: Before attaching any Instance Schedule, run `preflight --for-schedule` (or check `schedule grant-iam --dry-run`). Without `roles/compute.instanceAdmin.v1` on `service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com`, schedules attach cleanly but silently fail to power VMs on/off.
+5. **Fresh VM SSH Warm-Up**: After `create`, wait ~10–15 seconds before running `bootstrap` or `ssh` so Debian cloud-init / `sshd` finishes first-boot key propagation.
+6. **Local Client Eligibility (Ask + Detect First)**: Before ever suggesting downloading Clash Verge Rev, **ask the user** whether they already have a proxy client AND run `client detect` (checks known clients + active loopback proxy ports). When exporting configs, **prefer a complete `.yaml` file for local file import** over raw single-line share URIs (which some clients fail to parse).
+
 ## Core Safety Rules (Always Enforce)
 
 1. **Cost-safe defaults on creation**: Always use `--network-tier=STANDARD` (200 GiB/month account-wide free internet egress), `--boot-disk-type=pd-standard` (default 10 GB), and **ephemeral external IPv4** (released when stopped). Never create `PREMIUM` network tier or reserve static external IPs unless the user explicitly asks and acknowledges the cost.
@@ -22,16 +33,20 @@ Use the bundled zero-dependency Python 3.10+ controller `.agents/skills/gcp-vps-
 
 Run commands with `python .agents/skills/gcp-vps-skill/scripts/gcpvps.py <subcommand>` (add `--json` whenever you want structured output to inspect programmatically).
 
-### 1. Environment & Project Check
+### 1. Pre-Flight Eligibility & Environment Check
 ```bash
+# Recommended full pre-flight gate before provisioning or scheduling
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py preflight --region asia-east1 --for-schedule
+
+# Lightweight environment check
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py doctor
 ```
-Verifies `gcloud` binary (including automatic fallback to default Windows/macOS install locations if the shell PATH has not refreshed yet), active login account, default project, billing status, and Compute Engine API (`compute.googleapis.com`). If a project or Compute Engine API is not configured yet, use the built-in onboarding helpers:
+Verifies Google API network reachability, `gcloud` binary (with automatic Windows/macOS install-path fallback), active login account, default project, billing linkage, Compute Engine API, regional `CPUS`/`IN_USE_ADDRESSES` quotas, Compute Engine Service Agent IAM binding, and local proxy client status. If a project or Compute Engine API is not configured yet, use the built-in onboarding helpers:
 ```bash
 # List projects with billing status so the user can pick the credit-backed project
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py projects --with-billing
 
-# Select active project & enable Compute Engine API
+# Select active project & enable Compute Engine API (first-time enable takes ~30-60s)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py set-project <PROJECT_ID>
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py enable-api
 ```
@@ -165,3 +180,4 @@ Checks for:
 - Read [references/cost-and-regions.md](references/cost-and-regions.md) for full Google One AI credit tiers, region codes, Always Free rules, and itemized GCP pricing.
 - Read [references/guardrails-and-budget.md](references/guardrails-and-budget.md) for Billing Budget setup, Pub/Sub + Cloud Run Function hard-cap concepts, 200 GiB egress accounting, and Instance Schedule IAM troubleshooting.
 - Read [references/maintenance-and-clients.md](references/maintenance-and-clients.md) for post-provisioning bootstrap options, dual-source traffic monitoring, local client detection rules, and ephemeral IP syncing.
+- Read [references/troubleshooting-and-prereqs.md](references/troubleshooting-and-prereqs.md) for the complete stage-by-stage eligibility checklist and troubleshooting guide for every common choke point.

@@ -33,10 +33,15 @@
 
 所有子命令均支持 `--json`（便于 Agent 结构化解析）和 `--project <PROJECT_ID>`；变更类子命令均支持 `--dry-run` 先预览实际执行的 `gcloud` 命令。
 
-### 1. 环境体检、选项目与地区/费用测算
+### 1. 前置资格体检（`preflight` / `doctor`）、选项目与费用测算
+
+在建机或配定时策略前，建议先跑一遍 `preflight`，一次性核验**网络连通性、gcloud CLI、账号登录、结算绑定、Compute API、目标区 CPU/IPv4 剩余配额、定时策略 Service Agent IAM 权限以及本地代理客户端状态**，避免中途卡住。
 
 ```bash
-# 检查 gcloud CLI、登录态、默认项目、结算状态和 Compute Engine API（支持 Windows/macOS 安装路径自动兜底）
+# 全链路前置资格检查（推荐首次上手或换新区域前先跑）
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py preflight --region asia-east1 --for-schedule
+
+# 基础环境体检（支持 Windows/macOS 安装路径自动兜底）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py doctor
 
 # 查看当前账号下的项目及结算绑定状态，并选定默认项目、启用 Compute Engine API
@@ -176,6 +181,7 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py audit
   - [费用、赠金与地区选型参考](.agents/skills/gcp-vps-skill/references/cost-and-regions.md)
   - [防超支护栏、定时策略 IAM 与预算熔断指南](.agents/skills/gcp-vps-skill/references/guardrails-and-budget.md)
   - [建机后初始化、流量监控与开源客户端对接指南](.agents/skills/gcp-vps-skill/references/maintenance-and-clients.md)
+  - [易卡点前置资格检查与排错手册](.agents/skills/gcp-vps-skill/references/troubleshooting-and-prereqs.md)
 - **合规范围**：本仓库仅负责 Google Cloud Compute Engine 基础设施生命周期、标准 Linux 维护、流量监控与开源客户端本地配置管理，不内置第三方代理协议一键脚本，也不修改用户系统全局代理设置。
 
 ---
