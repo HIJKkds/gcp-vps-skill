@@ -13,7 +13,7 @@ Use the bundled zero-dependency Python 3.10+ controller `.agents/skills/gcp-vps-
 Before executing any step that may stall, fail, or incur charges, **verify eligibility first and clearly inform the user if a prerequisite is missing**:
 
 1. **Google One Credit & Billing Eligibility**: Before provisioning, confirm with the user that they have claimed their Google One AI Pro ($10/mo) or AI Ultra ($40/$100/mo) developer credits on the **same Google account** and linked them to a GCP project (`projects --with-billing`). If `billingEnabled` is `false`, STOP and direct the user to the Billing console link rather than running `enable-api` or `create`.
-2. **Network and gcloud**. Run `preflight --region <target>` first. The HTTPS proxy probe checks certificates before sending proxy credentials. Authenticated plaintext HTTP proxies are refused. Keep credentials out of chat and logs.
+2. **Network & `gcloud` CLI Eligibility**: Run `preflight --region <target>` first. The HTTPS proxy probe verifies TLS certificates and hostname before sending proxy credentials; authenticated plaintext HTTP proxies are refused. Keep credentials out of chat and logs. If `gcloud` is missing and the user asks to install it via `winget`, warn upfront that Windows will show a UAC prompt and installation takes ~3–6 minutes.
 3. **Compute Engine API & Regional Quota Eligibility**: `preflight --region <target>` verifies both `compute.googleapis.com` and remaining regional `CPUS` / `IN_USE_ADDRESSES` quotas. If a new account has `0` regional IPv4 or CPU quota, report it upfront and suggest another region or checking Billing verification instead of hitting `QUOTA_EXCEEDED`.
 4. **Instance Schedule IAM Eligibility**: Before attaching any Instance Schedule, run `preflight --for-schedule` (or preview `schedule grant-iam`). Without `compute.instances.start` and `compute.instances.stop` permissions on `service-<PROJECT_NUMBER>@compute-system.iam.gserviceaccount.com` (via a least-privilege custom role or `roles/compute.instanceAdmin.v1`), schedules attach cleanly but silently fail to power VMs on/off.
 5. **Fresh VM SSH Warm-Up**: After `create`, wait ~10–15 seconds before running `bootstrap` or `ssh` so Debian cloud-init / `sshd` finishes first-boot key propagation.
@@ -22,11 +22,11 @@ Before executing any step that may stall, fail, or incur charges, **verify eligi
 ## Core Safety Rules (Always Enforce)
 
 1. **Cost-safe & least-privilege defaults on creation**: Always use `--network-tier=STANDARD` (200 GiB/month account-wide free internet egress), `--boot-disk-type=pd-standard` (default 10 GB), **ephemeral external IPv4**, and `--no-service-account --no-scopes` (unless the user explicitly needs cloud API access from inside the VM). Never create `PREMIUM` network tier or reserve static external IPs unless explicitly requested. Note that **Spot/preemptible VMs are generally excluded from Google Cloud developer credit eligibility**; use regular on-demand `e2-micro` for credit-backed usage.
-2. **Scope and approval**. Pin the project and check the exact target. SSH, bootstrap, maintenance, SSH traffic checks and lifecycle actions default to managed instances. Only use `--allow-unmanaged`, `--allow-unmanaged-target` or `--stop-all-running` after the user approves the exact resources. For `delete`, `schedule delete` and `firewall close`, first use `--dry-run --json`. Show the user the project, resource ID and affected resources, including all disks and their auto-delete flags for VM deletion. After explicit approval repeat the same request with `--confirm-delete --plan-id PLAN_ID` from that preview. If the plan changes, stop and request approval of the new preview. Retained disks still cost money. On switch failures check the rollback report, especially after timeouts. Switching never copies data.
-3. **Pricing and preflight**. Creation, including `switch-region --create-if-missing`, performs required checks before writes. Stop on failed or unknown prerequisites. When pricing is unknown, only use `--accept-unknown-price` after the user verifies the price and explicitly accepts it. Billing linkage does not verify credit balance.
+2. **Scope and approval**: Pin the project and verify the exact target. SSH, bootstrap, maintenance, SSH traffic checks, schedule bindings, firewall tagging, and lifecycle actions default to `managed-by=gcp-vps-skill` instances. Only use `--allow-unmanaged`, `--allow-unmanaged-target`, or `--stop-all-running` after the user explicitly approves the exact resources. For `delete`, `schedule delete`, and `firewall close`, always run `--dry-run --json` first, show the user the project, resource ID, and affected resources (including ALL attached boot and data disks and their `autoDelete` flags for VM deletion), then repeat with `--confirm-delete --plan-id PLAN_ID` from that preview. If the resource changes before execution, stop and request approval on a new preview. Retained disks still incur monthly charges. On `switch-region` failures, check the rollback report (especially after timeouts); switching never copies data.
+3. **Pricing and preflight**: Creation, including `switch-region --create-if-missing`, runs required preflight checks (network, auth, project, billing, Compute API, regional quotas, and schedule IAM when `--schedule` is set) before any write. Stop on failed or unknown prerequisites. When pricing is unknown, creation pauses by default; only pass `--accept-unknown-price` after the user verifies official pricing and explicitly accepts it. Billing linkage does not verify credit balance.
 4. **Never claim GCP Budgets auto-stop VMs or guarantee zero spend**: Standard GCP Billing Budgets only send delayed notifications, and spend caps do not stop existing compute/storage charges.
-5. **Least-privilege Instance Schedule IAM**: `schedule grant-iam` defaults to preview-only (and prints a least-privilege custom role option with only `compute.instances.start`/`stop`); it only executes project-level IAM binding when `--apply` is explicitly passed by an admin.
-6. **Credentials and networks**. Do not put passwords, UUIDs or tokens in commands or logs. Prefer a blank private config template. Update a single named node in a supported block-list profile. Stop if the match is ambiguous. Use explicit `--source-ranges` and a dedicated network tag. Confirm the VPC, all affected instances and any public exposure before execution. Full internet access requires `--allow-public`. If `shared_targets` is nonempty, use a dedicated tag or obtain explicit approval before adding `--allow-shared-tag --plan-id PLAN_ID` from the preview.
+5. **Least-privilege Instance Schedule IAM**: `schedule grant-iam` defaults to preview-only (and prints a least-privilege custom role option with only `compute.instances.start`/`stop`); it only executes project-level IAM binding when `--apply` is explicitly passed by an admin. Unconditional project custom roles are verified via `includedPermissions`; conditional bindings remain `UNKNOWN`.
+6. **Credentials and networks**: Do not put passwords, UUIDs, or tokens in commands or logs. Prefer a blank private config template (`write_private_text` enforces owner-only permissions and rejects symlinks). Update a single named node in a supported block-list profile and stop if the match is ambiguous or duplicated. For `firewall open`, specify explicit `--source-ranges`, target `--network` (defaults to `default`), and a dedicated tag; full internet exposure requires `--allow-public`. If `shared_targets` is non-empty, switch to a dedicated tag or obtain explicit approval before passing `--allow-shared-tag --plan-id PLAN_ID` from the preview. `firewall close` only deletes verified `Managed by gcp-vps-skill` rules.
 7. **Ask the user AND detect local clients before prompting any download**: Do NOT rely solely on hardcoded client fingerprints. Before recommending or installing Clash Verge Rev (or any similar open-source client), ALWAYS (a) ask the user whether they already use a proxy/network client AND (b) run `client detect` (checks known clients plus active loopback proxy ports). Prefer exporting a complete `.yaml` file for local file import over raw single-line share URIs. Only run `client install --yes` after explicit user confirmation.
 
 ## Standard Agent Workflow
@@ -74,10 +74,12 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py create \
   --dry-run
 ```
 Optional flags:
-- `--spot` for Spot VM (`--provisioning-model=SPOT --instance-termination-action=STOP`)
-- `--schedule <policy-name>` to attach an existing regional Instance Schedule at creation time
+- `--spot` for Spot VM (`--provisioning-model=SPOT --instance-termination-action=STOP`; typically excluded from monthly developer credits)
+- `--schedule <policy-name>` to attach an existing regional Instance Schedule at creation time (triggers Service Agent IAM check)
 - `--zone <exact-zone>` to override the preset's default zone
 - `--image-family debian-12 --image-project debian-cloud` (defaults)
+- `--accept-unknown-price` ONLY after the user manually verifies official pricing for an unpriced machine/region
+- `--attach-default-sa` ONLY if the user explicitly needs the default Compute Engine service account inside the VM
 
 ### 4. Daily Lifecycle & Region Switching
 ```bash
@@ -114,6 +116,12 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule create \
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule attach \
   --policy daily-sleep \
   --instance vps-tw
+
+# 4) Delete a schedule (preview first to obtain plan_id, ensure no VMs are attached)
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule delete \
+  --name daily-sleep --region asia-east1 --dry-run --json
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule delete \
+  --name daily-sleep --region asia-east1 --confirm-delete --plan-id PLAN_ID
 ```
 
 ### 6. Post-Provisioning Setup, Firewall & Ongoing Maintenance
@@ -123,13 +131,20 @@ After a VM is created, ask the user which optional modules they want, preview wi
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --preset basic --dry-run
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py bootstrap vps-tw --bbr --swap 1024 --vnstat --fail2ban --harden-ssh
 
-# Tag-scoped VPC firewall rules (--source-ranges required; 0.0.0.0/0 requires --allow-public)
+# Tag-scoped VPC firewall rules (--network defaults to default; --source-ranges required;
+# 0.0.0.0/0 requires --allow-public; shared_targets requires --allow-shared-tag --plan-id PLAN_ID)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall list
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall open \
   --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge \
-  --source-ranges 203.0.113.5/32 --instance vps-tw --dry-run
+  --source-ranges 203.0.113.5/32 --instance vps-tw --dry-run --json
 
-# Routine health check (or add --upgrade for apt upgrade)
+# Close a managed firewall rule (preview first to obtain plan_id)
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall close \
+  --name allow-vps-https --dry-run --json
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall close \
+  --name allow-vps-https --confirm-delete --plan-id PLAN_ID
+
+# Routine health check (or add --upgrade for apt upgrade; managed VMs only by default)
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py maintain vps-tw
 ```
 
@@ -170,9 +185,10 @@ Run periodically or whenever the user suspects unexpected spend:
 ```bash
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py audit
 ```
-Checks for:
+Checks for (read-only report; never mutates resources):
 - VMs using `PREMIUM` network tier (HIGH severity)
 - Unused reserved static external IPv4 addresses (`$0.01/hr` idle fee, HIGH severity)
+- Attached Instance Schedules missing Service Agent start/stop IAM permissions (HIGH severity)
 - Multiple simultaneously `RUNNING` VMs (MEDIUM severity)
 - Running VMs without any Instance Schedule attached (MEDIUM severity)
 - Non-`pd-standard` disks or unattached orphaned disks (MEDIUM severity)

@@ -2,7 +2,7 @@
 
 ## 1. 建机后可选初始化模块（`bootstrap`）
 
-针对 `e2-micro`（1 GiB 内存 + Standard 公网路由）的真实痛点，本 Skill 提供可按需组合的幂等初始化模块（全部支持 `--dry-run` 先审阅完整脚本）：
+针对 `e2-micro`（1 GiB 内存 + Standard 公网路由）的真实痛点，本 Skill 提供可按需组合的幂等初始化模块（全部支持 `--dry-run` 先审阅完整脚本）。与 `ssh`、`maintain`、`traffic --via-ssh` 一样，`bootstrap` 默认仅允许访问带 `managed-by=gcp-vps-skill` 标签的托管实例；确需访问非托管机器须由用户核对后显式追加 `--allow-unmanaged`。
 
 | 模块参数 | 作用 | 推荐度 |
 | --- | --- | --- |
@@ -31,7 +31,7 @@
    ```bash
    python .agents/skills/gcp-vps-skill/scripts/gcpvps.py traffic --via-ssh --instance vps-tw
    ```
-   - 适合刚建机、未开启 Monitoring API，或想核对机内真实网卡计数时使用。
+   - 适合刚建机、未开启 Monitoring API，或想核对机内真实网卡计数时使用（默认仅限托管实例，非托管实例需显式 `--allow-unmanaged`）。
 
 ## 3. 开源客户端接入规范（先检后装 + 临时 IP 自动同步）
 
@@ -67,9 +67,11 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client detect
      --output ~/gcp-vps-tw.yaml
    ```
    *(按你在 VPS 上自建的服务类型调整 `--type` 与 `--port`，并在本地安全填入你自己的认证凭据后导入客户端。)*
-2. 每次开机换新 IP 后，一键把最新临时 IP 写回该本地配置文件（写前自动备份 `.bak`）：
+2. 每次开机换新 IP 后，一键把最新临时 IP 写回该本地配置文件（写前自动备份 `.bak`；原文件与 `.bak` 均拒绝符号链接并设置为当前用户专属权限——POSIX `0600` / Windows `icacls`）：
    ```bash
    python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client update-ip \
      --profile ~/gcp-vps-tw.yaml \
      --instance vps-tw
    ```
+   - **配置解析与多节点保护边界**：`update-ip` 仅改写标准块状 YAML 列表（`proxies:` 下逐项以 `-` 分隔的节点块），不依赖 `name:` 与 `server:` 的书写顺序；若文件包含多个节点，必须显式传 `--proxy-name <节点名>`（混合回环节点与普通节点时同样强制要求）；遇到重名节点、单节点重复 `server:` 字段、流式内联写法（`{...}`）或无法判定归属的结构时，直接中止写回以防误改其他节点。
+   - **脱敏要求**：`export-profile` 预览默认隐藏密码与 UUID（显示 `<REDACTED>`），推荐导出为空白模板文件后再由用户在本地手动填写凭据，切勿把明文凭据粘贴进对话日志；`--server` 与 `--bypass-ip` 仅接受纯 IP/域名，拒绝携带协议头或内嵌账号密码的 URL。

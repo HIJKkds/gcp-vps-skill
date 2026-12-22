@@ -29,9 +29,16 @@
 
 ---
 
-## 三、常用命令速查
+## 三、安全护栏与常用命令速查
 
-建议显式传入 `--project <PROJECT_ID>`，使用 `--json` 获取结构化输出，先用 `--dry-run` 核对变更。预览可能读取云端元数据。项目隔离和最小权限 IAM 仍然必要，资源标签和确认参数只能减少误操作。
+建议显式传入 `--project <PROJECT_ID>`，使用 `--json` 获取结构化输出，先用 `--dry-run` 核对变更（预览可能读取云端元数据）。项目隔离和最小权限 IAM 仍然必要，资源标签与确认参数用于降低误操作风险、不代替人工授权。
+
+核心安全机制（与脚本行为保持一致）：
+- **写入前内置预检**：`create` 与 `switch-region --create-if-missing` 写入前会自动复核网络、登录、项目、结算绑定、Compute API 与目标区 CPU / IPv4 配额（指定 `--schedule` 时同步校验 Service Agent 启停权限）；未知价格默认暂停，需人工核对官方报价后追加 `--accept-unknown-price`。
+- **托管资源隔离**：`start` / `stop` / `delete`、`schedule attach` / `detach`、`firewall open --instance` 以及全部 SSH 类入口（`ssh`、`bootstrap`、`maintain`、`traffic --via-ssh`）默认仅操作带 `managed-by=gcp-vps-skill` 标签的实例；非托管实例须逐台核对并经用户明确授权后传 `--allow-unmanaged`。
+- **预览计划绑定（`plan_id`）**：`delete`、`schedule delete`、`firewall close` 及命中共享标签的 `firewall open` 必须先运行 `--dry-run --json` 拿到 `plan_id`，执行时重读云端资源比对项目、资源 ID 与磁盘/规则明细，有变化即中止并要求重新预览。
+- **切区全链路回滚**：切区任一步骤（解绑、停机、启动/新建）失败时按逆序尝试恢复已完成操作；遇超时先按实例 ID 核对云端真实状态再决定是否回滚，不迁移机内数据。
+- **代理与本地凭据防护**：HTTPS 代理先校验 TLS 证书与主机名再发送认证头，带密码的明文 HTTP 代理直接拒绝；导出配置预览默认脱敏，落盘文件与 `.bak` 备份拒绝符号链接并设置当前用户专属权限（POSIX `0600` / Windows `icacls`）。
 
 ### 1. 前置资格体检（`preflight` / `doctor`）、选项目与费用测算
 
@@ -135,6 +142,12 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule create \
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule attach \
   --policy daily-sleep \
   --instance vps-tw
+
+# 4) 删除时间表策略（先预览拿到 plan_id，核对策略 ID 与绑定实例为空后再删）
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule delete \
+  --name daily-sleep --region asia-east1 --dry-run --json
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py schedule delete \
+  --name daily-sleep --region asia-east1 --confirm-delete --plan-id PLAN_ID
 ```
 
 ### 5. 建机后初始化、防火墙与日常维护
@@ -149,11 +162,17 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall open \
   --name allow-vps-https --ports tcp:443,udp:443 --tag vps-edge \
   --source-ranges 203.0.113.5/32 --instance vps-tw --dry-run
 
+# 关闭托管防火墙规则（先预览拿到 plan_id，核对规则 ID 与托管标记后再删）
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall close \
+  --name allow-vps-https --dry-run --json
+python .agents/skills/gcp-vps-skill/scripts/gcpvps.py firewall close \
+  --name allow-vps-https --confirm-delete --plan-id PLAN_ID
+
 # 一键远程巡检（负载/内存/Swap/磁盘/BBR/流量；追加 --upgrade 可同步做系统更新）
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py maintain vps-tw
 ```
 
-防火墙规则默认使用 `default` 网络，可用 `--network` 指定其他 VPC。检查预览的 `affected_instances` 和 `shared_targets`。优先使用独立标签，确需覆盖额外目标时核对后追加 `--allow-shared-tag --plan-id PLAN_ID`。关闭规则会校验托管说明、规则类型、ID 和配置。
+防火墙规则默认作用于 `default` 网络（可用 `--network` 指定其他 VPC）。预览会列出同 VPC 下的 `affected_instances` 和 `shared_targets`：优先为目标机使用独立标签；若确实要覆盖额外目标，须先核对清单再追加 `--allow-shared-tag --plan-id PLAN_ID`。如果建规则成功但给实例打标签失败，脚本会自动尝试清理刚创建的同 ID 规则。`firewall close` 仅允许删除经核验带 `Managed by gcp-vps-skill` 托管标记的规则。
 
 ### 6. 查看已用流量（对照 200 GiB 免费红线）
 
@@ -189,9 +208,10 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py client update-ip \
 python .agents/skills/gcp-vps-skill/scripts/gcpvps.py audit
 ```
 
-自动扫描并按风险分级报告：
+自动扫描并按风险分级报告（只读巡检，不会自动修改或删除资源）：
 - `[HIGH]` 使用 `PREMIUM` 高级网络的实例网卡（发往中国大陆约 0.23 USD/GiB）
 - `[HIGH]` 闲置的保留静态外部 IPv4（未挂实例反而按 0.01 USD/小时收费）
+- `[HIGH]` 已挂载定时开关机策略但 Compute Engine Service Agent 缺少 `compute.instances.start`/`stop` 权限
 - `[MEDIUM]` 同时处于 `RUNNING` 状态的多台实例、未挂定时策略的运行中实例、非 `pd-standard` 磁盘与未挂载的孤立磁盘
 
 ---
@@ -208,6 +228,8 @@ python .agents/skills/gcp-vps-skill/scripts/gcpvps.py audit
 ---
 
 ## 五、本地测试
+
+仓库内置全离线单元测试套件（`tests/test_gcpvps.py` 常规功能与回归 + `tests/test_safety.py` 安全边界与故障恢复，全部通过 mock 运行，不会访问或改动真实 GCP 资源）：
 
 ```bash
 python -m unittest discover -s tests -v
